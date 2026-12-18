@@ -23,6 +23,11 @@ type Fn<A extends unknown[] = [string]> = (...args: A) => string
 
 /** Static HTML texts: `data-t="key"` (innerHTML) and `data-t-ph="key"` (placeholder). */
 type StaticKey =
+  | "timeOfDay" | "authored" | "sunrise" | "noon" | "sunset" | "night"
+  | "staticShadow" | "movingShadow" | "sparse" | "dense"
+  | "combat" | "combatClose" | "combatUnavailable" | "combatMean" | "combatSlow" | "combatTris" | "combatFew" | "combatFrames"
+  | "advanced" | "benchmark" | "defaults" | "verGraphics" | "reloadGraphics" | "testing" | "benchFailed" | "preset" | "enable" | "disable"
+  | "shadows" | "reflections" | "occlusion" | "textures" | "vegetation" | "antialias"
   | "title" | "nameLabel" | "namePh" | "oneTap" | "oneTapSub" | "create" | "createSub" | "join"
   | "roomsTitle" | "armarie" | "settings" | "vocab" | "minutesLabel" | "botsLabel" | "levelLabel" | "reachLabel"
   | "ff" | "singleLabel" | "back" | "createGo" | "joinGo" | "armarieTitle" | "sens" | "fov" | "volume" | "music" | "quality" | "qLow" | "qMid"
@@ -129,6 +134,7 @@ export interface Strings {
     /** The look selector's label (Cumò, Vêr). */
     readonly look: string
   }
+  readonly loading: Record<import("./loading.ts").LoadingStep | "retry" | "room", string>
   readonly net: {
     readonly connecting: string
     readonly connected: Fn
@@ -442,6 +448,16 @@ const fur: Strings = {
     volume: "Volum",
     music: "Musiche",
     quality: "Cualitât grafiche",
+    staticShadow: "Fermis", movingShadow: "Dinamichis", sparse: "Rade", dense: "Fisse",
+    timeOfDay: "Ore dal dì", authored: "De mape", sunrise: "Albe", noon: "Misdì", sunset: "Tramont", night: "Gnot",
+    combat: "Prove di combatiment · 12 s", combatClose: "Siere", combatUnavailable: "No disponibil",
+    combatFew: "Mancul di 100 fotograms", combatFrames: "fotograms",
+    combatMean: "Medie", combatSlow: "Fotogram plui lent", combatTris: "Triangui par fotogram",
+    advanced: "Grafiche avanzade", benchmark: "Regole in automatic", defaults: "Torne ai valôrs di base",
+    testing: "Prove de schede grafiche…", benchFailed: "Prove no disponibile", preset: "Di base", enable: "Sì", disable: "No",
+    shadows: "Ombrenis", reflections: "Riflès", occlusion: "Oclusion ambientâl", textures: "Tramis", vegetation: "Vegetazion", antialias: "Antialiasing",
+    verGraphics: "Tramis e oclusion ambientâl dome cun Vêr.",
+    reloadGraphics: "Par aplicâ lis modifichis, torne a cjariâ la pagjine o torne a vierzi il zûc.",
     qLow: "Basse (il portatil dal nono)",
     qMid: "Medie",
     qHigh: "Alte (ombrenis bielis)",
@@ -641,6 +657,11 @@ const fur: Strings = {
       online: "Ducj a puedin viodile e jentrâ"
     },
     look: "Aspiet"
+  },
+  loading: {
+    room: "Si vierç la partide…", engine: "Si prepare il zûc…", world: "Si prepare la mape…",
+    assets: "Si cjarie lis armis e lis figuris…", graphics: "Si prepare la grafiche…",
+    failed: "No si à podût cjariâ il zûc.", retry: "Torne a provâ"
   },
   net: {
     connecting: "Conession al server…",
@@ -912,6 +933,16 @@ const it: Strings = {
     volume: "Volume",
     music: "Musica",
     quality: "Qualità grafica",
+    staticShadow: "Statiche", movingShadow: "Dinamiche", sparse: "Rada", dense: "Fitta",
+    timeOfDay: "Ora del giorno", authored: "Della mappa", sunrise: "Alba", noon: "Mezzogiorno", sunset: "Tramonto", night: "Notte",
+    combat: "Test di combattimento · 12 s", combatClose: "Chiudi", combatUnavailable: "Non disponibile",
+    combatFew: "Meno di 100 fotogrammi", combatFrames: "fotogrammi",
+    combatMean: "Media", combatSlow: "Fotogramma più lento", combatTris: "Triangoli per fotogramma",
+    advanced: "Grafica avanzata", benchmark: "Regola automaticamente", defaults: "Ripristina profilo",
+    testing: "Test della scheda video…", benchFailed: "Test non disponibile", preset: "Profilo", enable: "Sì", disable: "No",
+    shadows: "Ombre", reflections: "Riflessi", occlusion: "Occlusione ambientale", textures: "Texture", vegetation: "Vegetazione", antialias: "Antialiasing",
+    verGraphics: "Texture e occlusione ambientale solo con Vêr.",
+    reloadGraphics: "Ricarica la pagina o riavvia il gioco per applicare le modifiche.",
     qLow: "Bassa (il portatile del nonno)",
     qMid: "Media",
     qHigh: "Alta (ombre belle)",
@@ -1111,6 +1142,11 @@ const it: Strings = {
       online: "Tutti possono vederla ed entrare"
     },
     look: "Aspetto"
+  },
+  loading: {
+    room: "Apertura della partita…", engine: "Preparazione del gioco…", world: "Preparazione della mappa…",
+    assets: "Caricamento di armi e texture…", graphics: "Preparazione della grafica…",
+    failed: "Caricamento non riuscito.", retry: "Riprova"
   },
   net: {
     connecting: "Connessione al server…",

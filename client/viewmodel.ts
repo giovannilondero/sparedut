@@ -4,97 +4,58 @@
  * summed onto a single "rig": breathing, step, inertia, recoil, reload, switch.
  */
 import * as THREE from "three"
-import type { Viewmodel, ViewmodelFrame } from "./contracts.ts"
-import { WEAPON_IDS, type WeaponId } from "../shared/weapons.ts"
-import { HEN_IN, HEN_RELOAD, henDrop } from "./firstperson.ts"
-import { bump, burlapTex, clamp, damp, flashTex, put, ramp, std } from "./models/kit.ts"
-import { sgnapeBottle } from "./models/props.ts"
-import { buildWeapon, CHAIN_PERIOD, remodel, type WeaponModel } from "./models/weapons.ts"
+import type { GameAudio, Viewmodel, ViewmodelFrame } from "./contracts.ts"
+import { WEAPONS, WEAPON_IDS, type WeaponId } from "../shared/weapons.ts"
+import { stepDistance } from "./firstperson.ts"
+import { hangingBell } from "./models/bell.ts"
+import { bump, clamp, damp, flashTex, ramp } from "./models/kit.ts"
+import { arm } from "./models/hands.ts"
+import { clearance, drawWeapon, recoil, WEIGHT } from "./models/handling.ts"
+import { ejector } from "./models/ammunition.ts"
+import { mechanism } from "./models/mechanism.ts"
+import { loading } from "./models/reload.ts"
+import { handLighting } from "./models/lighting.ts"
+import { deployment } from "./models/deployment.ts"
+import { timeSlice } from "./loading.ts"
+import { bakedWeapon, buildWeapon, CHAIN_PERIOD, remodel, type WeaponModel } from "./models/weapons.ts"
 
 interface Hold {
   readonly hip: readonly [number, number, number]
   readonly rot: readonly [number, number, number]
   /** Aim pose (null = centred on the line of sight). */
   readonly aim: readonly [number, number, number] | null
-  readonly kickZ: number
-  readonly kickR: number
   readonly flash: number
 }
 
 const HOLD: Record<WeaponId, Hold> = {
-  mescul: { hip: [0.2, -0.2, -0.38], rot: [0.55, 0.3, 0.45], aim: [0.1, -0.17, -0.42], kickZ: 0, kickR: 0, flash: 0 },
-  mandi: { hip: [0.13, -0.13, -0.36], rot: [0.02, 0.04, 0], aim: null, kickZ: 0.03, kickR: 0.14, flash: 0.12 },
-  cramar: { hip: [0.14, -0.15, -0.36], rot: [0.02, 0.05, 0], aim: null, kickZ: 0.016, kickR: 0.045, flash: 0.16 },
-  doplete: { hip: [0.14, -0.14, -0.34], rot: [0.02, 0.05, 0], aim: null, kickZ: 0.07, kickR: 0.26, flash: 0.26 },
-  cjampanili: { hip: [0.14, -0.14, -0.34], rot: [0.02, 0.04, 0], aim: null, kickZ: 0.06, kickR: 0.18, flash: 0.22 },
-  mulin: { hip: [0.15, -0.2, -0.38], rot: [0.02, 0.05, 0], aim: [0.06, -0.2, -0.36], kickZ: 0.006, kickR: 0.012, flash: 0.14 },
-  miedi: { hip: [0.15, -0.17, -0.36], rot: [0.03, 0.06, 0], aim: [0.1, -0.16, -0.34], kickZ: 0, kickR: 0, flash: 0 },
-  gjalinis: { hip: [0.16, -0.19, -0.36], rot: [0.03, 0.07, 0], aim: [0.09, -0.19, -0.36], kickZ: 0.07, kickR: 0.16, flash: 0.22 },
-  lanciafrico: { hip: [0.17, -0.21, -0.4], rot: [0.03, 0.06, 0], aim: null, kickZ: 0.08, kickR: 0.2, flash: 0.3 },
+  mescul: { hip: [0.2, -0.2, -0.38], rot: [0.55, 0.3, 0.45], aim: [0.1, -0.17, -0.42], flash: 0 },
+  mandi: { hip: [0.13, -0.13, -0.36], rot: [0.02, 0.04, 0], aim: null, flash: 0.12 },
+  cramar: { hip: [0.14, -0.15, -0.36], rot: [0.02, 0.05, 0], aim: null, flash: 0.16 },
+  doplete: { hip: [0.14, -0.14, -0.34], rot: [0.02, 0.05, 0], aim: null, flash: 0.26 },
+  cjampanili: { hip: [0.14, -0.14, -0.34], rot: [0.02, 0.04, 0], aim: null, flash: 0.22 },
+  mulin: { hip: [0.19, -0.235, -0.49], rot: [0.03, 0.13, 0], aim: [0.075, -0.226, -0.44], flash: 0.14 },
+  miedi: { hip: [0.15, -0.194, -0.46], rot: [0.03, 0.09, 0], aim: [0.1, -0.179, -0.415], flash: 0 },
+  gjalinis: { hip: [0.149, -0.196, -0.48], rot: [0.03, 0.1, 0], aim: [0.09, -0.19, -0.44], flash: 0.22 },
+  lanciafrico: { hip: [0.17, -0.21, -0.4], rot: [0.03, 0.06, 0], aim: null, flash: 0.3 },
   // the casot's panel: low and to the right, its top edge under the crosshair, turned a little inwards
-  panel: { hip: [0.34, -0.56, -0.62], rot: [0.12, -0.3, 0.04], aim: null, kickZ: 0, kickR: 0, flash: 0 },
+  panel: { hip: [0.34, -0.555, -0.69], rot: [0.12, -0.3, 0.04], aim: null, flash: 0 },
   // at the turret: the gun sits in front, centred, held with both hands
-  mitraie: { hip: [0.09, -0.25, -0.34], rot: [0, 0, 0], aim: null, kickZ: 0.008, kickR: 0.01, flash: 0.18 },
+  mitraie: { hip: [0.09, -0.25, -0.34], rot: [0, 0, 0], aim: null, flash: 0.18 },
   // held low with both hands, the bar forward; no aiming
-  motosee: { hip: [0.3, -0.42, -0.56], rot: [0.3, 0.34, 0.22], aim: null, kickZ: 0.004, kickR: 0.01, flash: 0 }
+  motosee: { hip: [0.29, -0.348, -0.56], rot: [0.28, 0.335, 0.19], aim: null, flash: 0 }
 }
 
-const SWITCH_DOWN = 0.16
-const SWITCH_UP = 0.22
 const SWING = 0.42
 /** The panel's strike: drawn back to the right, swept across in an arc, then back. */
 const BASH = 0.5
-const TOSS = 0.6
 /** How far the sight stays below the line of sight when aiming (m). */
 const AIM_DROP = 0.035
 const BOLT_CYCLE = 0.65
-/** The hen cannon's hatch (weapon space): the top of its collar and its centre along the tube. */
-const HATCH_TOP = 0.166
-const HATCH_Z = -0.12
-/** Within a hen's turn at the hatch, when the hand lets her go to drop in. */
-const HEN_LET_GO = 0.5
-/** A dropped hen's size against the one at the mouth, and where the hand holds her. */
-const DROP_SCALE = 0.75
-const HEN_IN_HAND = new THREE.Vector3(-0.05, -0.005, 0.01)
-/** Where the hand brings each hen from, and the point over the hatch where it lets her go. */
-const HEN_FROM = new THREE.Vector3(-0.12, -0.06, -0.1)
-const HEN_OVER = new THREE.Vector3(0, HATCH_TOP + 0.08, HATCH_Z)
-const Y = new THREE.Vector3(0, 1, 0)
-const X = new THREE.Vector3(1, 0, 0)
-
-const skin = () => std("vm-skin", { color: 0xe3a985, roughness: 0.75 })
-const linen = () => std("vm-linen", { color: 0xe9e2d0, map: burlapTex(), roughness: 0.95 })
-const cuff = () => std("vm-cuff", { color: 0x6b4a2a, roughness: 0.9 })
-
-/** Hand + sleeve leaving the frame in direction `dir` (rig space). */
-function arm(parent: THREE.Object3D, at: THREE.Vector3, dir: THREE.Vector3, hold: Euler3): THREE.Group {
-  const g = new THREE.Group()
-  // a hand is not part of the weapon: a detailed model leaves it where it is
-  g.userData.keep = true
-  g.position.copy(at)
-  parent.add(g)
-  put(g, new THREE.BoxGeometry(0.044, 0.052, 0.082), skin(), 0, -0.006, 0.008)
-  put(g, new THREE.BoxGeometry(0.016, 0.016, 0.04), skin(), -0.022, 0.012, -0.012, 0, 0.3)
-  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(...hold)).invert()
-  const d = dir.clone().normalize().applyQuaternion(q)
-  const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.028, 0.44, 10), linen())
-  sleeve.position.copy(d).multiplyScalar(0.27)
-  sleeve.quaternion.setFromUnitVectors(Y, d)
-  g.add(sleeve)
-  const c = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.03, 10), cuff())
-  c.position.copy(d).multiplyScalar(0.055)
-  c.quaternion.copy(sleeve.quaternion)
-  g.add(c)
-  return g
-}
-
-type Euler3 = readonly [number, number, number]
 
 interface Slot {
   readonly id: WeaponId
   readonly model: WeaponModel
   readonly hold: Hold
-  readonly leftArm: THREE.Group
   readonly leftBase: THREE.Vector3
   /** Rest transforms of the moving parts. */
   readonly rest: { o: THREE.Object3D; p: THREE.Vector3; r: THREE.Euler; v: boolean }[]
@@ -103,41 +64,50 @@ interface Slot {
 function makeSlot(id: WeaponId): Slot {
   const model = buildWeapon(id)
   const hold = HOLD[id]
-  arm(model.root, new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.25, -0.55, 0.8), hold.rot)
-  const leftBase = model.left ? model.left.clone() : new THREE.Vector3(-0.1, -0.22, 0.08)
-  const leftArm = arm(model.root, leftBase, new THREE.Vector3(-0.35, -0.5, 0.8), hold.rot)
-  leftArm.visible = model.left !== null
+  const leftBase = model.left ? model.left.clone() : new THREE.Vector3(-.32, -.38, .08)
   const rest: Slot["rest"] = []
   const parts = model.parts
-  for (const o of [parts.mag, parts.slide, parts.barrels, parts.bolt, parts.frico, parts.pouch, parts.spinner, parts.lid, ...(parts.shells ?? [])])
+  for (const o of [parts.mag, parts.slide, parts.barrels, parts.bolt, parts.bell, parts.frico, parts.pouch, parts.spinner, parts.lid, ...(parts.shells ?? [])])
     if (o) rest.push({ o, p: o.position.clone(), r: o.rotation.clone(), v: o.visible })
   model.root.visible = false
-  return { id, model, hold, leftArm, leftBase, rest }
+  return { id, model, hold, leftBase, rest }
 }
 
-export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel {
+/** Bake each remote weapon from its fresh rig before fitting the detailed model.
+ * No bot has to rebuild a gun in the first few frames of a match. */
+export async function prepareViewmodel(camera: THREE.PerspectiveCamera) {
+  const slots = {} as Record<WeaponId, Slot>
+  const pause = timeSlice()
+  for (const id of WEAPON_IDS) {
+    slots[id] = makeSlot(id)
+    await pause()
+    bakedWeapon(id, slots[id].model)
+    await pause()
+  }
+  return createViewmodel(camera, slots)
+}
+
+export function createViewmodel(worldCamera: THREE.PerspectiveCamera, prepared?: Record<WeaponId, Slot>): Viewmodel {
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(60, worldCamera.aspect, 0.01, 10)
 
-  // warm late-afternoon light, low sun from the left
-  scene.add(new THREE.HemisphereLight(0xffe2b8, 0x4a3c30, 1.1))
-  const sun = new THREE.DirectionalLight(0xffc27a, 2.4)
-  sun.position.set(-1.2, 1.4, 0.6)
-  scene.add(sun)
-  const rim = new THREE.DirectionalLight(0x9ab8ff, 0.5)
-  rim.position.set(1, 0.3, -1)
-  scene.add(rim)
-  const fill = new THREE.DirectionalLight(0xffe8d0, 0.9)
-  fill.position.set(0.4, 0.6, 1)
-  scene.add(fill)
+  const illuminate = handLighting(scene, worldCamera)
   const muzzleLight = new THREE.PointLight(0xffb060, 0, 3, 2)
   scene.add(muzzleLight)
 
   const rig = new THREE.Group()
   scene.add(rig)
-  const slots = {} as Record<WeaponId, Slot>
+  const left = arm(-1), right = arm(1)
+  const kick = recoil()
+  const wall = clearance(worldCamera)
+  const draw = drawWeapon()
+  const cases = new THREE.Group()
+  scene.add(cases)
+  const actionParts = mechanism()
+  const shells = ejector(rig, cases)
+  const slots = prepared ?? {} as Record<WeaponId, Slot>
   for (const id of WEAPON_IDS) {
-    slots[id] = makeSlot(id)
+    slots[id] ??= makeSlot(id)
     rig.add(slots[id].model.root)
   }
 
@@ -146,35 +116,29 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
   flash.visible = false
   flash.renderOrder = 10
 
-  // left arm for throwing the boce of sgnape
-  const toss = new THREE.Group()
-  scene.add(toss)
-  arm(toss, new THREE.Vector3(), new THREE.Vector3(-0.2, -0.6, 0.75), [0, 0, 0])
-  const bottle = sgnapeBottle()
-  bottle.position.set(0.0, 0.0, -0.02)
-  bottle.rotation.set(-0.3, 0, 0.2)
-  bottle.scale.setScalar(0.8)
-  toss.add(bottle)
-  toss.visible = false
-
+  // Preserve the screen position and apparent size when crossing from
+  // the fixed hand FOV into the world (including when aiming).
+  function toWorld(point: THREE.Vector3) {
+    const k = Math.tan(THREE.MathUtils.degToRad(worldCamera.fov) / 2) / worldCamera.zoom / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)
+    point.x *= k
+    point.y *= k
+    point.applyMatrix4(worldCamera.matrixWorld)
+    return k
+  }
+  const item = deployment(left, worldCamera, toWorld)
+  const inverseRig = new THREE.Quaternion()
   let cur: Slot | null = null
-  let pending: WeaponId | null = null
-  let switchT = -1 // <SWITCH_DOWN: lower; then raise
+  let swingBell: ReturnType<typeof hangingBell> | undefined
+  let previous: ViewmodelFrame | undefined
   let fireT = 9
   let spinA = 0
-  let rec = 0
   let swingT = -1
   let bashT = -1
   let boltT = -1
-  let tossT = -1
   let loaded = true
-  let reloadHens = 0
-  /** Whether a hen sat at the mouth when the cannon's reload began. */
-  let mouthBefore = false
-  /** The hens a cannon reload drops in: copies of the one at the mouth, made on the first reload. */
-  let drops: THREE.Object3D[] = []
   let t = 0
   let bob = 0
+  let restBreath = 0
   let aimB = 0
   let sprintB = 0
   let crouchB = 0
@@ -190,13 +154,26 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
   let prevV = 0
 
   const A = { px: 0, py: 0, pz: 0, rx: 0, ry: 0, rz: 0 }
-  const hand = new THREE.Vector3()
-  const tmp = new THREE.Vector3()
+  const reloadMotion = loading(rig, left, right, A)
+
+  let inspection: { progress: number; audio?: Pick<GameAudio, "play"> } | null = null
 
   function show(id: WeaponId) {
+    inspection = null
     if (cur) cur.model.root.visible = false
     cur = slots[id]
+    const bell = cur.model.parts.bell
+    swingBell = bell && hangingBell(bell, worldCamera)
     cur.model.root.visible = true
+    cur.model.root.add(right.root, left.root)
+    kick.clear()
+    wall.reset()
+    swayX = swayY = 0
+    fireT = 9
+    previous = undefined
+    pend = pendV = prevV = 0
+    prevX = rig.position.x
+    actionParts.mount(id, cur.model)
     cur.model.muzzle.add(flash)
     flash.scale.setScalar(cur.hold.flash)
     swingT = -1
@@ -213,171 +190,6 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
     }
   }
 
-  /** Reloads: move the parts and accumulate into A; return the left hand's weight on `hand`. */
-  function animateReload(s: Slot, p: number): number {
-    const P = s.model.parts
-    switch (s.id) {
-      case "mandi": {
-        const env = ramp(p, 0, 0.15) - ramp(p, 0.85, 1)
-        A.rx += 0.3 * env
-        A.rz += 0.45 * env
-        A.px -= 0.02 * env
-        A.py += 0.02 * env
-        const out = p < 0.38 ? ramp(p, 0.08, 0.28) : 1 - ramp(p, 0.45, 0.7)
-        P.mag!.position.y -= 0.16 * out
-        P.mag!.visible = !(p > 0.3 && p < 0.45)
-        P.slide!.position.z += 0.035 * bump(p, 0.78, 0.9)
-        const yy = -0.1 - 0.16 * out
-        hand.set(-0.005, 0.961 * yy, -0.276 * yy)
-        return ramp(p, 0.28, 0.42) - ramp(p, 0.7, 0.84)
-      }
-      case "cramar": {
-        const env = ramp(p, 0, 0.12) - ramp(p, 0.88, 1)
-        A.rz -= 0.45 * env
-        A.rx += 0.12 * env
-        A.px -= 0.015 * env
-        A.py += 0.015 * env
-        const out = p < 0.4 ? ramp(p, 0.1, 0.3) : 1 - ramp(p, 0.5, 0.72)
-        P.mag!.position.y -= 0.18 * out
-        P.mag!.position.x -= 0.06 * out
-        P.mag!.rotation.z = 0.6 * out
-        P.mag!.visible = !(p > 0.32 && p < 0.48)
-        P.bolt!.position.z += 0.07 * bump(p, 0.8, 0.95)
-        hand.set(-0.06 * out - 0.04, -0.06 - 0.18 * out, -0.13)
-        return ramp(p, 0.06, 0.16) - ramp(p, 0.72, 0.84)
-      }
-      case "doplete": {
-        const env = ramp(p, 0, 0.12) - ramp(p, 0.9, 1)
-        A.rx += 0.2 * env
-        A.rz += 0.25 * env
-        A.py += 0.02 * env
-        const open = ramp(p, 0.06, 0.18) - ramp(p, 0.8, 0.9)
-        const b = P.barrels!
-        b.rotation.x = -0.65 * open
-        let ins = 0
-        P.shells!.forEach((sh, i) => {
-          const q = p - i * 0.05
-          if (q < 0.36) {
-            const e = ramp(q, 0.18, 0.34)
-            sh.position.z += 0.25 * e
-            sh.position.y += 0.14 * e - 0.25 * e * e
-            sh.rotation.x = e * 7
-            sh.visible = q > 0.1 && e < 0.98
-          } else if (q < 0.8) {
-            ins = ramp(q, 0.45, 0.72)
-            sh.position.y += 0.08 * (1 - ins)
-            sh.position.z += 0.14 * (1 - ins)
-            sh.visible = q > 0.42
-          }
-        })
-        hand.set(0, 0.07 + 0.08 * (1 - ins), -0.06 + 0.14 * (1 - ins))
-        // the left hand follows the fore-end when the barrels open
-        tmp.copy(s.leftBase).sub(b.position).applyAxisAngle(X, b.rotation.x).add(b.position)
-        s.leftArm.position.copy(tmp)
-        return ramp(p, 0.34, 0.45) - ramp(p, 0.74, 0.84)
-      }
-      case "cjampanili": {
-        const env = ramp(p, 0, 0.1) - ramp(p, 0.9, 1)
-        A.rz += 0.3 * env
-        A.rx += 0.08 * env
-        A.py += 0.02 * env
-        A.px -= 0.02 * env
-        P.bolt!.rotation.z = 1.1 * (ramp(p, 0.05, 0.12) - ramp(p, 0.9, 0.96))
-        P.bolt!.position.z += 0.07 * (ramp(p, 0.12, 0.2) - ramp(p, 0.82, 0.9))
-        if (p > 0.3 && p < 0.75) A.py -= 0.006 * Math.abs(Math.sin(((p - 0.3) / 0.45) * 5 * Math.PI))
-        hand.set(0.005, 0.1, 0.02)
-        return ramp(p, 0.22, 0.3) - ramp(p, 0.76, 0.84)
-      }
-      case "lanciafrico": {
-        const env = ramp(p, 0, 0.12) - ramp(p, 0.88, 1)
-        A.rx += 0.45 * env
-        A.py -= 0.03 * env
-        A.pz += 0.04 * env
-        A.rz -= 0.1 * env
-        const f = P.frico!
-        const inn = ramp(p, 0.4, 0.72)
-        f.visible = loaded || p > 0.15
-        f.position.x += -0.06 * (1 - inn)
-        f.position.y += 0.12 * (1 - inn)
-        f.position.z += -0.16 * (1 - inn)
-        f.rotation.x = 0.8 * (1 - inn)
-        hand.copy(f.position).add(tmp.set(-0.03, -0.02, 0.03))
-        return ramp(p, 0.1, 0.25) - ramp(p, 0.75, 0.88)
-      }
-      case "mulin": {
-        // the box is lowered and the belt changed
-        const env = ramp(p, 0, 0.12) - ramp(p, 0.86, 1)
-        A.rz -= 0.25 * env
-        A.rx += 0.12 * env
-        A.py -= 0.03 * env
-        const m = P.mag!
-        const out = ramp(p, 0.15, 0.35) - ramp(p, 0.6, 0.8)
-        m.position.y -= 0.12 * out
-        m.position.x += 0.05 * out
-        hand.copy(m.position).add(tmp.set(0, 0.02, 0.02))
-        return ramp(p, 0.1, 0.2) - ramp(p, 0.8, 0.9)
-      }
-      case "gjalinis": {
-        // brought a little to the centre and tipped forward, so the hatch on top faces the eye
-        // (a long tube: rolling it would swing its back end into the view). The lid opens, the left hand drops the hens in one at a time,
-        // the lid closes and the next hen comes up to the mouth
-        const env = ramp(p, 0, 0.1) - ramp(p, 0.9, 1)
-        A.rz += 0.1 * env
-        A.rx -= 0.12 * env
-        A.px -= 0.05 * env
-        A.py -= 0.01 * env
-        const [o0, o1] = HEN_RELOAD.lidOpen
-        const [c0, c1] = HEN_RELOAD.lidClose
-        // the lid swings right back onto the tube, towards the shooter, out of the way of the hatch
-        P.lid!.rotation.x += 2.7 * (ramp(p, o0, o1) - ramp(p, c0, c1))
-        // the hand comes from low on the left, lifts each hen over the hatch and lets go
-        const from = HEN_FROM
-        const over = HEN_OVER
-        if (drops.length < reloadHens) makeDrops(s, reloadHens)
-        hand.copy(from)
-        drops.forEach((hen, i) => {
-          const d = i < reloadHens ? henDrop(p, reloadHens, i) : 0
-          hen.visible = d > 0 && d < HEN_IN
-          if (d <= 0 || d >= 1) return
-          const lift = clamp(d / HEN_LET_GO, 0, 1)
-          const fall = clamp((d - HEN_LET_GO) / (HEN_IN - HEN_LET_GO), 0, 1)
-          const e = lift * lift * (3 - 2 * lift)
-          hen.position.lerpVectors(from, over, e)
-          hen.position.y -= (over.y - HATCH_TOP + 0.02) * fall * fall
-          hen.rotation.set(-1.2 * fall, 0, Math.sin(d * 40) * 0.25 * (1 - fall))
-          hen.scale.setScalar(DROP_SCALE * (1 - 0.55 * fall))
-          if (d < HEN_LET_GO) hand.copy(hen.position).add(HEN_IN_HAND)
-          else hand.lerpVectors(over, from, ramp(d, HEN_LET_GO, 1)).add(HEN_IN_HAND)
-        })
-        // an empty cannon: the hen comes up to the mouth from inside the tube
-        if (!mouthBefore) P.frico!.position.z += 0.06 * (1 - ramp(p, HEN_RELOAD.mouth, 0.98))
-        return ramp(p, 0.12, 0.2) - ramp(p, 0.78, 0.88)
-      }
-      case "miedi": {
-        // the tank is filled and pumped
-        const env = ramp(p, 0, 0.12) - ramp(p, 0.88, 1)
-        A.rx += 0.3 * env
-        A.rz += 0.15 * env
-        const pump = P.pouch!
-        pump.position.y += 0.03 * Math.abs(Math.sin(ramp(p, 0.3, 0.85) * 4 * Math.PI))
-        hand.copy(pump.position).add(tmp.set(0, 0.02, 0.07))
-        return ramp(p, 0.2, 0.3) - ramp(p, 0.82, 0.9)
-      }
-      default:
-        return 0
-    }
-  }
-
-  /** Copies of the hen at the mouth, for the cannon's reload (the detailed hen too, once it is in). */
-  function makeDrops(s: Slot, n: number) {
-    while (drops.length < n) {
-      const hen = s.model.parts.frico!.clone(true)
-      hen.visible = false
-      s.model.root.add(hen)
-      drops.push(hen)
-    }
-  }
-
   function update(dt: number, f: ViewmodelFrame) {
     dt = Math.min(dt, 0.1)
     t += dt
@@ -386,28 +198,25 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       camera.updateProjectionMatrix()
     }
 
-    // weapon switch: down, swap, up
-    let sw = 0
-    if (switchT >= 0) {
-      switchT += dt
-      if (pending && switchT >= SWITCH_DOWN) {
-        show(pending)
-        pending = null
-      }
-      sw = switchT < SWITCH_DOWN ? ramp(switchT, 0, SWITCH_DOWN) : 1 - ramp(switchT, SWITCH_DOWN, SWITCH_DOWN + SWITCH_UP)
-      if (switchT > SWITCH_DOWN + SWITCH_UP) switchT = -1
-    }
+    const sw = draw.step(dt, cur?.id, show) ** 2
     if (!cur) return
     const s = cur
     const h = s.hold
+    // Keep an interrupted reload in its last pose until below the screen.
+    if (draw.lowering && previous) f = previous
+    else previous = f
     rest(s)
-    s.leftArm.position.copy(s.leftBase)
+    left.root.position.copy(s.leftBase)
+    right.root.position.setScalar(0)
+    left.root.quaternion.identity()
+    reloadMotion.reset(f)
     A.px = A.py = A.pz = A.rx = A.ry = A.rz = 0
 
     const reload = f.reload !== null && f.reload < 1 ? f.reload : null
     const reloading = reload !== null
     if (reloading) boltT = -1
-    aimB = damp(aimB, f.aiming && !reloading && sw === 0 ? 1 : 0, 16, dt)
+    const weight = WEIGHT[s.id]
+    aimB = damp(aimB, f.aiming && !reloading && sw === 0 ? 1 : 0, 16 / weight, dt)
     sprintB = damp(sprintB, f.sprinting && !f.aiming && !reloading && swingT < 0 ? 1 : 0, 8, dt)
     crouchB = damp(crouchB, f.crouch ? 1 : 0, 10, dt)
     airB = damp(airB, f.grounded ? 0 : 1, 8, dt)
@@ -415,19 +224,22 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
     wasGrounded = f.grounded
     land = damp(land, 0, 7, dt)
     speedB = damp(speedB, f.grounded ? clamp(f.speed / 6, 0, 1.4) : 0, 10, dt)
-    bob += dt * f.speed * (f.grounded ? 3.9 : 0.5)
+    // One side-to-side cycle per pair of footfalls, with a smooth dip on each.
+    if (f.grounded) bob += dt * f.speed * Math.PI / stepDistance(f.crouch)
 
-    // step and breathing
+    // Steps
     const still = 1 - aimB * 0.85
-    const bAmp = speedB * (1 + sprintB * 0.8) * still
+    const bAmp = speedB * (1 + sprintB * 0.45) * still
     A.px += Math.sin(bob) * 0.012 * bAmp
-    A.py += -Math.abs(Math.cos(bob)) * 0.014 * bAmp + Math.sin(t * 1.7) * 0.003 * (1 - aimB * 0.7)
+    A.py += -(1 + Math.cos(2 * bob)) * 0.007 * bAmp
     A.rz += Math.sin(bob) * 0.02 * bAmp
-    A.rx += Math.sin(t * 1.7 + 0.5) * 0.006 * (1 - aimB * 0.7)
 
     // look inertia (lookDx/lookDy like the mouse: + right, + down): the weapon lags behind
-    swayX = damp(swayX, clamp(-f.lookDx * 1.2, -0.05, 0.05), 9, dt)
-    swayY = damp(swayY, clamp(f.lookDy * 1.2, -0.05, 0.05), 9, dt)
+    // Look deltas are radians per frame. Use angular speed so that
+    // sensitivity to turning is the same at different refresh rates.
+    const lag = .02 * weight / Math.max(dt, .001)
+    swayX = damp(swayX, clamp(-f.lookDx * lag, -.055, .055), 10 / weight, dt)
+    swayY = damp(swayY, clamp(f.lookDy * lag, -.055, .055), 10 / weight, dt)
     const sk = 1 - aimB * 0.6
     A.px += swayX * sk
     A.py += swayY * sk
@@ -454,22 +266,27 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       A.ry += Math.sin(t * 0.8) * 0.05
     }
 
-    // recoil
-    rec = damp(rec, 0, 13, dt)
+    // Anchor the cheek and shoulder before the barrel rises. Only the
+    // overlay moves here. Camera kick and the shot direction stay with game.ts.
+    kick.step(dt)
+    shells.step(dt)
+    const lastShot = fireT
     fireT += dt
-    A.pz += rec * h.kickZ
-    A.rx += rec * h.kickR
-    A.py += rec * h.kickZ * 0.3
-    if (s.id === "mandi") s.model.parts.slide!.position.z += 0.03 * Math.max(0, 1 - fireT / 0.07)
-    if (s.id === "cramar") s.model.parts.bolt!.position.z += 0.04 * Math.max(0, 1 - fireT / 0.05)
-    if (s.id === "lanciafrico" && !reloading) s.model.parts.frico!.visible = loaded
-    // the hen at the cannon's mouth, and the hens a reload drops in, as the first-person presentation says
-    if (s.id === "gjalinis") {
-      s.model.parts.frico!.visible = f.henAtMouth
-      reloadHens = f.reloadHens
-      if (!reloading) mouthBefore = f.henAtMouth
-      for (const hen of drops) hen.visible = false
+    A.pz += kick.back
+    A.py += kick.back * .24
+    A.rx += kick.pitch
+    A.ry -= kick.roll * .65
+    A.rz += kick.roll
+    if (!reloading && f.mag !== undefined && s.id === "lanciafrico") loaded = f.mag > 0
+    if (!reloading && s.id === "lanciafrico") s.model.parts.frico!.visible = loaded
+    if (s.id === "gjalinis") s.model.parts.frico!.visible = f.henAtMouth
+    if (!reloading && (s.id === "mandi" || s.id === "cramar" || s.id === "mulin")) {
+      if (lastShot < .014 && fireT >= .014) shells.eject(s.id)
+      const back = ramp(fireT, 0, .019)
+      if (s.id === "mandi") s.model.parts.slide!.position.z += .034 * back * (f.mag === 0 ? 1 : 1 - ramp(fireT, .032, .086))
+      if (s.id === "cramar") s.model.parts.bolt!.position.z += .046 * back * (1 - ramp(fireT, .023, .079))
     }
+
     // the Mulin's barrels turn with the spin; the miedi pumps while spraying
     if (s.id === "mulin") {
       spinA += f.spin * dt * 38
@@ -484,7 +301,7 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       spinA += f.spin * dt * 30
       s.model.parts.chain!.position.z = -(spinA % CHAIN_PERIOD)
     }
-    if (s.id === "miedi" && fireT < 0.12) s.model.parts.pouch!.position.y += 0.012 * Math.sin(fireT * 50)
+    if (s.id === "miedi" && !reloading) s.model.parts.pouch!.position.y += .012 * bump(fireT, 0, .12)
 
     // mescul slash: wind up to the right, sweep to the left
     if (swingT >= 0) {
@@ -513,42 +330,48 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       if (p >= 1) bashT = -1
     }
 
-    // cjampanili bolt after the shot
+    // Open the trigger finger when lowering or sprinting. The fore-end
+    // of a long gun rests across the palm, transverse to a vertical grip.
+    const action = bump(fireT, 0, .117)
+    const relax = Math.max(sw, sprintB, Number(reloading))
+    actionParts.step(dt, t, action * (1 - relax), reloading, f.mag)
+    const melee = s.id === "mescul" || s.id === "panel"
+    right.pose(-.19, 0, 0, 1, .95 - .13 * relax, melee ? .93 : .58 + .28 * action - .37 * relax, .92)
+    const cradle = s.id === "doplete" || s.id === "cjampanili" || s.id === "mescul" || s.id === "miedi"
+    left.pose(cradle ? -1.26 : s.id === "motosee" ? 1.36 : -.17, 0, cradle ? .28 : 0, 1, .94 - .11 * sw, .87, .83)
     if (boltT >= 0 && !reloading) {
+      const was = boltT
       boltT += dt
-      const q = (boltT - 0.2) / BOLT_CYCLE
-      if (q > 0) {
-        const b = s.model.parts.bolt!
-        b.rotation.z = 1.1 * (ramp(q, 0, 0.15) - ramp(q, 0.7, 0.85))
-        b.position.z += 0.07 * (ramp(q, 0.15, 0.35) - ramp(q, 0.5, 0.7))
-        A.rz += 0.08 * bump(q, 0, 1)
-      }
+      const q = (boltT - .146) / BOLT_CYCLE
+      if (q > 0) reloadMotion.cycle(s.model.parts.bolt!, q)
+      if (was < .146 + .437 * BOLT_CYCLE && q >= .437) shells.eject(s.id)
       if (q >= 1) boltT = -1
     }
-
-    // reload
-    let handW = 0
-    if (reload !== null) handW = clamp(animateReload(s, reload), 0, 1)
-    else if (f.reload !== null && s.id === "lanciafrico") loaded = true
-    if (handW > 0.001) s.leftArm.position.lerp(hand, handW)
-    s.leftArm.visible = s.model.left !== null || handW > 0.01
-
-    // throwing the bomb with the left hand
-    if (tossT >= 0) {
-      tossT += dt
-      const p = tossT / TOSS
-      toss.visible = p < 1
-      bottle.visible = p < 0.52
-      const up = ramp(p, 0, 0.35)
-      const fw = ramp(p, 0.35, 0.52)
-      const back = ramp(p, 0.55, 1)
-      toss.position.set(-0.26 + 0.08 * up + 0.1 * fw - 0.05 * back, -0.36 + 0.24 * up + 0.12 * fw - 0.4 * back, -0.34 - 0.06 * up - 0.3 * fw + 0.3 * back)
-      toss.rotation.set(0.3 * up - 0.9 * fw, 0.2, 0.3 * up)
-      bottle.rotation.z = 0.2 + p * 4
-      A.py -= 0.04 * bump(p, 0, 1)
-      A.rz -= 0.12 * bump(p, 0, 1)
-      if (p >= 1) tossT = -1
+    let supporting = reload === null ? s.model.left !== null : reloadMotion.pose(s.id, s.model, reload, f)
+    if (f.reload === 1 && s.id === "lanciafrico") loaded = true
+    if (reloading || f.aiming || f.sprinting || sw || item.active || !rig.visible) inspection = null
+    if (inspection) {
+      const before = inspection.progress
+      const p = inspection.progress = Math.min(1, before + dt / 1.86)
+      supporting = reloadMotion.inspect(s.id, s.model, p, f.mag ?? 0)
+      const { mag, slide, bolt, barrels, lid } = s.model.parts
+      const cue = (at: number, sound: "reload_pull" | "reload_release" | "reload_insert" | "reload_close") => {
+        if (before < at && p >= at) inspection?.audio?.play(sound, { volume: .51, rate: 1.08 })
+      }
+      if (mag) {
+        cue(.182, "reload_release")
+        cue(.554, "reload_insert")
+      }
+      if ((slide && f.mag) || s.id === "cramar") {
+        cue(.68, "reload_pull")
+        cue(.812, "reload_close")
+      } else if (barrels || bolt || lid) {
+        cue(.245, "reload_pull")
+        cue(.736, "reload_close")
+      }
+      if (p >= 1) inspection = null
     }
+    item.step(dt, A)
 
     // pendulum of the cramâr's pouch (the medic's `pouch` is a pump rod: it does not swing)
     if (s.id === "cramar" && s.model.parts.pouch) {
@@ -563,18 +386,68 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       s.model.parts.pouch.rotation.x = Math.sin(t * 2.1) * 0.05 + swayY * 3
     }
 
+    // Sweep past the lower right edge. The easing reaches zero velocity
+    // at the swap, even when the selection reverses partway through.
+    const arc = Math.sin(sw * Math.PI)
+    A.px += .155 * sw - .037 * arc
+    A.pz += .081 * sw
+    A.ry -= .45 * sw
+    A.rz += .53 * sw + .093 * arc
+
+    // When looking at our feet, carry the gun a little further aside.
+    const down = ramp(-worldCamera.rotation.x, .68, 1.42) * (1 - aimB) * (1 - sw)
+    A.px += .074 * down
+    A.py -= .059 * down
+    A.rz -= .11 * down
+
     // final composition: hip ↔ aim, plus all the additions
     const [hx, hy, hz] = h.hip
     // When aiming the weapon rises to the centre but stays a hair below the line of sight: the top of the
     // sight ~3.5 cm below the eye, so the target in the centre stays uncovered.
     const aim = h.aim ?? [0, -s.model.sightH - AIM_DROP, hz - 0.04]
+    // Keep melee swings and the mounted gun free. The physical reach is
+    // measured in the extended pose, so tucking cannot clear its own probe.
+    const reach = melee || s.id === "mitraie" || s.id === "motosee" ? 0 : -hz - s.model.muzzle.position.z
+    const contact = wall.step(dt, f.trace, reach, hx * (1 - aimB), hy + (aim[1] - hy) * aimB, weight)
+    const free = (1 - sw) * (1 - .75 * sprintB) * (reloading ? .32 : 1)
+    const tuck = contact.tucked * free
+    A.px -= .049 * contact.sideways * free
+    A.ry += .29 * contact.sideways * free
+    A.pz += .116 * tuck
+    A.py -= .023 * tuck
+    A.rx -= .49 * tuck
+    A.rz += .22 * tuck
     rig.position.set(
       hx + (aim[0] - hx) * aimB + A.px,
-      hy + (aim[1] - hy) * aimB + A.py - sw * 0.28,
+      hy + (aim[1] - hy) * aimB + A.py - sw * .39,
       hz + (aim[2] - hz) * aimB + A.pz
     )
     const ka = 1 - aimB
-    rig.rotation.set(h.rot[0] * ka + A.rx - sw * 0.9, h.rot[1] * ka + A.ry, h.rot[2] * ka + A.rz)
+    rig.rotation.set(h.rot[0] * ka + A.rx - sw * .79, h.rot[1] * ka + A.ry, h.rot[2] * ka + A.rz)
+
+    inverseRig.copy(rig.quaternion).invert()
+    item.pose(rig, inverseRig, supporting)
+    if (left.root.visible) left.finish(inverseRig, rig.position)
+    right.finish(inverseRig, rig.position)
+
+    // Let the shoulders settle into a breath after stopping. The hands
+    // and sleeves rise together, independently of the camera and aim ray.
+    const busy = inspection || reloading || sw > 0 || item.active || swingT >= 0 || bashT >= 0 || fireT < .28
+    const resting = f.grounded && !busy && !f.sprinting ? 1 - ramp(f.speed, .06, 1.35) : 0
+    restBreath = damp(restBreath, resting, resting > restBreath ? 3.2 : 10, dt)
+    const breath = restBreath * (1 - .91 * aimB) * (1 - .48 * crouchB)
+    // A quicker inhale, a longer release, then a short rest. The wrists
+    // lag the chest a little and trace a shallow arc as the stock rises.
+    const cycle = (t / 4.1 + .021 * Math.sin(.79 * t)) % 1
+    const chest = 2 * (ramp(cycle, 0, .39) - ramp(cycle, .39, .94)) - 1
+    const arcBreath = Math.sin(cycle * 2 * Math.PI)
+    rig.position.x += .0032 * breath * arcBreath
+    rig.position.y += .0085 * breath * chest
+    rig.position.z -= .004 * breath * chest
+    rig.rotation.x += .012 * breath * (chest - .24 * arcBreath)
+    rig.rotation.y += .003 * breath * (arcBreath + .45 * chest)
+    rig.rotation.z -= .008 * breath * (chest + .35 * arcBreath)
+    swingBell?.(dt)
 
     // flash
     flash.visible = fireT < 0.05 && h.flash > 0
@@ -589,14 +462,12 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
   return {
     scene,
     camera,
+    illuminate,
     remodel(id, detailed) {
       // The file may arrive in the middle of a reload: the parts go on their pivots at rest.
       const s = slots[id]
       // the reload's hens are copies of the hen at the mouth: made again from the new one
-      if (id === "gjalinis") {
-        for (const hen of drops) hen.removeFromParent()
-        drops = []
-      }
+      if (id === "gjalinis") reloadMotion.clearHens()
       const now = s.rest.map(({ o }) => ({ p: o.position.clone(), r: o.rotation.clone() }))
       for (const { o, p, r } of s.rest) {
         o.position.copy(p)
@@ -609,18 +480,27 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
       })
     },
     setWeapon(id) {
-      if (cur?.id === id && !pending) return
-      if (!cur) {
-        show(id)
-        switchT = SWITCH_DOWN
-        return
-      }
-      pending = id
-      // if it was being raised, lower it again from the same height
-      if (switchT < 0) switchT = 0
-      else if (switchT >= SWITCH_DOWN) switchT = SWITCH_DOWN * (1 - ramp(switchT, SWITCH_DOWN, SWITCH_DOWN + SWITCH_UP))
+      if (!cur) show(id)
+      else draw.select(id)
     },
-    fire() {
+    resetWeapon(id) {
+      actionParts.reset()
+      draw.reset()
+      show(id)
+      for (const casing of cases.children) casing.visible = false
+      item.reset()
+      loaded = wasGrounded = true
+      aimB = sprintB = crouchB = airB = speedB = 0
+      restBreath = swayX = swayY = land = bob = spinA = 0
+      flash.visible = false
+      muzzleLight.intensity = 0
+    },
+    inspect(audio) {
+      if (cur && WEAPONS[cur.id].reloadTicks && !inspection && rig.visible && boltT < 0 && fireT > .15)
+        inspection = { progress: 0, audio }
+    },
+    fire(audio) {
+      inspection = null
       if (!cur) return
       if (cur.id === "mescul") {
         swingT = 0
@@ -630,28 +510,24 @@ export function createViewmodel(worldCamera: THREE.PerspectiveCamera): Viewmodel
         bashT = 0
         return
       }
-      rec = 1
+      actionParts.shot(audio)
+      kick.fire(cur.id, aimB)
       fireT = 0
       if (cur.id === "cjampanili") boltT = 0
       if (cur.id === "lanciafrico") loaded = false
     },
-    throwBomb() {
-      tossT = 0
-    },
+    deploy: item.start,
+    get release() { return rig.visible ? item.release : null },
     update,
     setVisible(v) {
-      rig.visible = v
-      toss.visible = v && tossT >= 0
+      rig.visible = cases.visible = v
     },
     muzzleWorld(target) {
       if (!cur) return target.setFromMatrixPosition(worldCamera.matrixWorld)
       scene.updateMatrixWorld()
       cur.model.muzzle.getWorldPosition(target)
-      // same point on screen with the world's FOV
-      const k = Math.tan(THREE.MathUtils.degToRad(worldCamera.fov) / 2) / worldCamera.zoom / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)
-      target.x *= k
-      target.y *= k
-      return target.applyMatrix4(worldCamera.matrixWorld)
+      toWorld(target)
+      return target
     }
   }
 }

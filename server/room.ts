@@ -28,7 +28,8 @@ import { isTraining, TRAINING, type StationId } from "../shared/training/index.t
 import { teamSwitch } from "../shared/teams.ts"
 import { STATION_BOT_PRIMARY, type StationBot } from "../shared/training/station.ts"
 import type { TrainingStart } from "../shared/training/start.ts"
-import type { PrimaryId } from "../shared/weapons.ts"
+import { RAIBL_MINE, SGNAPE_BOMB, WEAPONS, type Deployable, type PrimaryId } from "../shared/weapons.ts"
+import { Squad } from "./tactics.ts"
 import { BotBrain } from "./bot.ts"
 import { navGraph } from "./nav.ts"
 import { botsOf, FoeBrain, postOf, RouteBrain, stationGraph, stationOf, type Brain } from "./station-bot.ts"
@@ -63,6 +64,7 @@ export interface Member {
 
 /** A room's settings. Read the password of its access only through `admits`. */
 export type RoomSettings = Reached<RoomAccess> & {
+  readonly timeOfDay?: RoomInfo["timeOfDay"]
   readonly mode: ModeId
   readonly map: MapId
   readonly minutes: number
@@ -81,6 +83,7 @@ export class Room {
   readonly physics: PhysicsWorld
   readonly sim: Sim
   readonly members = new Map<string, Member>()
+  private squad = new Squad()
   private bots = new Map<string, BotBrain>()
   /** A training's bots: the current station's, kept present by `keepStationBots`. */
   private stationBots = new Map<string, Brain>()
@@ -195,7 +198,7 @@ export class Room {
     if (this.full) return
     const primaries: PrimaryId[] = ["cramar", "cramar", "doplete", "cjampanili", "mulin", "miedi", "gjalinis", "cramar", "motosee"]
     const id = this.seatBot(team, (n) => primaries[n % primaries.length], null)
-    this.bots.set(id, new BotBrain(id, this.level, navGraph(this.physics), this.physics, botCounter))
+    this.bots.set(id, new BotBrain(id, this.level, navGraph(this.physics), this.physics, botCounter, this.squad))
   }
 
   /**
@@ -430,10 +433,18 @@ export class Room {
     this.startSent = false
     // Entering the Muster clears every ready mark: the members must see it.
     const mustered = before !== "Muster" && world.phase.tag === "Muster"
+    if (mustered) this.squad.clear()
     if (mustered) for (const m of this.humans) m.ready = false
     const swapped = (this.training && this.keepStationBots()) || this.seatWaiting()
     const respawned = events.some((e) => e.t === "spawn") && this.takeRespawnedPrimaries()
     for (const e of events) {
+      if (e.t === "shot" && this.bots.size && WEAPONS[e.w].mode !== "melee" && WEAPONS[e.w].mode !== "held") {
+        const shooter = world.players.find(p => p.session === e.s)
+        if (shooter) this.squad.gunshot(shooter, e.o, world.tick)
+      } else if (e.t === "launch" && this.bots.size && (e.k === "gjaline" || e.k === "frico")) {
+        const shooter = world.players.find(p => p.session === e.s)
+        if (shooter) this.squad.gunshot(shooter, [shooter.body.x, shooter.body.y, shooter.body.z], world.tick)
+      }
       this.events.push(e)
       // Bots are furlans: now and then they comment.
       if (e.t === "kill" && e.k && this.bots.has(e.k) && Math.random() < 0.18) {
@@ -489,8 +500,20 @@ export class Room {
     const w = this.world
     const carriers = new Set<string>()
     for (const f of Object.values(w.flags)) if (f._tag === "carried") carriers.add(f.by)
+    // A projectile can change indices when another expires. Resolve each
+    // recent launch against this exact snapshot for all watching clients.
+    const releasing = new Map<string, Partial<Record<Deployable, number>>>()
+    const proj = w.projectiles.map((p, index) => {
+      if ((p.kind === "sgnape" && p.age < SGNAPE_BOMB.cooldownTicks) || (p.kind === "mine" && p.age < RAIBL_MINE.cooldownTicks)) {
+        const recent = releasing.get(p.owner) ?? {}
+        recent[p.kind] = index
+        releasing.set(p.owner, recent)
+      }
+      return [p.kind, r2(p.x), r2(p.y), r2(p.z)] as const
+    })
     const others: SnapOther[] = w.players.map((p) => ({
       id: p.session,
+      releasing: releasing.get(p.session),
       x: r2(p.body.x),
       y: r2(p.body.y),
       z: r2(p.body.z),
@@ -525,7 +548,7 @@ export class Room {
       doors: w.doors.map((d) => Math.ceil(d)),
       panels: w.panels.map((p) => (p.tag === "tearing" ? { ...p, progress: r2(p.progress) } : p)),
       pickups: w.pickups.map((p) => PICKUP_CHAR[p]).join(""),
-      proj: w.projectiles.map((p) => [p.kind, r2(p.x), r2(p.y), r2(p.z)] as const),
+      proj,
       players: others,
       training: w.training,
       ev: this.events
@@ -539,6 +562,7 @@ export class Room {
         you: me
           ? {
               body: me.body,
+              releasing: releasing.get(m.id),
               seq: me.seq,
               hp: Math.ceil(me.hp),
               armor: Math.ceil(me.armor),
@@ -609,6 +633,7 @@ export class Room {
       ...this.summary(),
       hostId: this.hostId,
       minutes: this.settings.minutes,
+      ...(this.settings.timeOfDay && { timeOfDay: this.settings.timeOfDay }),
       level: this.level,
       ff: this.settings.ff,
       roster: [...this.members.values()].map((m) => ({ id: m.id, name: m.name, team: m.team, primary: this.primaryOf(m), ready: m.ready, bot: m.bot, away: false, place: m.place }))

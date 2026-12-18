@@ -1,12 +1,14 @@
 /**
  * Game audio: every sound is synthesized here (no files), encoded as WAV
- * and played with Howler. Positional in 3D when they have a point in the world.
+ * or mixed in the shared Howler context with 3D positioning and room responses.
  */
 import { Howl, Howler } from "howler"
 import type { GameAudio, MotoseeEngine, P3, SoundName } from "./contracts.ts"
+import { acoustics, spatialEffect } from "./audio/acoustics.ts"
 import { SR, wav } from "./audio/dsp.ts"
 import { renderTechno } from "./audio/techno.ts"
 import { renderVillotta } from "./audio/music.ts"
+import type { Samples } from "./audio/synthesis.worker.ts"
 import { renderMotosee, SFX, renderSound } from "./audio/sfx.ts"
 
 type Range = "far" | "mid" | "near"
@@ -75,7 +77,15 @@ const SPECS: Record<SoundName, Spec> = {
   throw: spec("mid", 3, 0.6, 0.05),
   boom: spec("far", 4, 1, 0.06),
   bounce: spec("mid", 4, 0.6, 0.08),
-  reload: spec("near", 3, 0.6),
+  reload_release: spec("near", 5, .76, .035),
+  reload_pouch: spec("near", 4, .45, .05),
+  reload_insert: spec("near", 5, .82, .025),
+  reload_pull: spec("near", 5, .72, .03),
+  reload_close: spec("near", 5, .81, .02),
+  reload_eject: spec("near", 6, .56, .055),
+  reload_round: spec("near", 6, .74, .04),
+  reload_pump: spec("near", 4, .64, .02),
+  reload_thump: spec("near", 4, .78, .04),
   switch: spec("near", 2, 0.5),
   dry: spec("near", 2, 0.6),
   melee_swing: spec("mid", 3, 0.6, 0.08),
@@ -107,19 +117,17 @@ const SPECS: Record<SoundName, Spec> = {
 }
 
 const NAMES = Object.keys(SFX) as SoundName[]
-/** Long and not urgent: synthesized in the background after startup. */
-const LATE: readonly SoundName[] = ["death", "respawn", "flag_taken", "flag_returned", "flag_captured", "streak", "bells", "victory", "defeat"]
 const MUSIC_FADE = 1200
 
 const toUrl = (pcm: Float32Array) => URL.createObjectURL(new Blob([wav(pcm)], { type: "audio/wav" }))
 const tick = () => new Promise(r => setTimeout(r, 0))
 
-export function createAudio(): GameAudio {
+export function createAudio(): GameAudio & { ready: Promise<void> } {
   const urls = new Map<SoundName, string[]>()
-  const t0 = performance.now()
-  for (const name of NAMES) if (!LATE.includes(name)) urls.set(name, renderSound(name).map(toUrl))
-  console.info(`[audio] effects synthesized in ${(performance.now() - t0).toFixed(0)} ms`)
-
+  const spatial = new Map<SoundName, Float32Array[]>()
+  let field: ReturnType<typeof acoustics> | null = null
+  let ambientOn = false
+  const scene = () => field ??= acoustics(Howler.ctx, Howler.masterGain)
   // Howls are created on first use, so the AudioContext is born after a gesture
   let howls: Map<SoundName, Howl[]> | null = null
   let listener: [P3, number] = [[0, 0, 0], 0]
@@ -142,15 +150,18 @@ export function createAudio(): GameAudio {
     applyListener()
     return howls
   }
-  /** Synthesizes a late sound if it isn't ready yet (immediately too, if needed now). */
-  const renderLate = (name: SoundName) => {
+  const prepareSound = (name: SoundName, samples?: Float32Array[]) => {
+    if (samples && spatialEffect(name)) {
+      spatial.set(name, samples)
+      return
+    }
     if (urls.has(name)) return
-    urls.set(name, renderSound(name).map(toUrl))
+    urls.set(name, (samples ?? spatial.get(name) ?? renderSound(name)).map(toUrl))
     if (howls) makeHowls(name)
   }
   const howlsOf = (name: SoundName) => {
     const h = ensure()
-    renderLate(name)
+    prepareSound(name)
     return h.get(name)
   }
 
@@ -159,20 +170,35 @@ export function createAudio(): GameAudio {
   let music: Howl | null = null
   let musicOn = false
   let musicLoading = false
-  // in the background, in small chunks: first the long sounds, then the villotta
-  const musicUrl = (async () => {
-    const t1 = performance.now()
-    for (const name of LATE) {
-      await tick()
-      renderLate(name)
+  // Keep the first menu paint and its click handlers independent of the
+  // synthesizer. A sound requested before its turn is made by howlsOf.
+  let sawPcm: ReturnType<typeof renderMotosee>
+  const ready = (async () => {
+    let worker: Worker | undefined
+    try {
+      worker = new Worker(new URL("./audio/synthesis.worker.ts", import.meta.url), { type: "module" })
+      const synth = worker
+      sawPcm = await new Promise<ReturnType<typeof renderMotosee>>((resolve, reject) => {
+        synth.onerror = synth.onmessageerror = reject
+        synth.onmessage = ({ data }: MessageEvent<Samples>) => {
+          if ("saw" in data) resolve(data.saw)
+          else prepareSound(data.name, data.variants)
+        }
+        synth.postMessage(NAMES)
+      })
+    } catch {
+      // The game can still play if module workers are unavailable.
+      for (const name of NAMES) {
+        if (spatial.has(name) || urls.has(name)) continue
+        await tick()
+        prepareSound(name, renderSound(name))
+      }
+      sawPcm = renderMotosee()
+    } finally {
+      worker?.terminate()
     }
-    const t2 = performance.now()
-    const src = toUrl(await renderVillotta())
-    console.info(
-      `[audio] long sounds in ${(t2 - t1).toFixed(0)} ms, villotta in ${(performance.now() - t2).toFixed(0)} ms (in background)`
-    )
-    return src
   })()
+  const musicUrl = ready.then(async () => toUrl(await renderVillotta()))
 
   const startMusic = () => {
     if (!musicOn) return
@@ -227,7 +253,6 @@ export function createAudio(): GameAudio {
 
   // The Motosee's engines: two loops per engine (the engine and the grind), on Web Audio directly
   // so that rev and grind glide; synthesized now, turned into buffers once the context exists.
-  const sawPcm = renderMotosee()
   /** One engine running: its two loops, their levels, where it is heard from, and the targets last set. */
   type Engine = {
     engine: AudioBufferSourceNode
@@ -307,6 +332,7 @@ export function createAudio(): GameAudio {
   }
 
   return {
+    ready,
     motosees(list) {
       if (!list.length && !engines.size) return
       ensure()
@@ -351,10 +377,33 @@ export function createAudio(): GameAudio {
       startMusic()
     },
 
+    environment(map, enclosed, trace, reflection) {
+      if (!map && !field) return
+      ensure()
+      if (!Howler.usingWebAudio || !Howler.ctx) return
+      // Howler cannot count sources scheduled on our Web Audio bus.
+      if (ambientOn !== !!map) {
+        ambientOn = !!map
+        Howler.autoSuspend = !ambientOn
+        if (ambientOn && Howler.ctx.state === "suspended") void Howler.ctx.resume()
+      }
+      scene().environment(map, enclosed, trace, reflection)
+    },
+
     play(name, opts) {
+      const s = SPECS[name]
+      const samples = spatial.get(name)
+      const rate = (opts?.rate ?? 1) * (1 + (Math.random() * 2 - 1) * s.jitter)
+      const gain = s.gain * (opts?.volume ?? 1)
+      if (samples) {
+        ensure()
+        if (Howler.usingWebAudio && Howler.ctx) {
+          scene().play(name, samples, listener[0], { at: opts?.at, floor: opts?.floor, trajectories: opts?.trajectories, gain, rate, limit: s.voices, range: RANGES[s.range] })
+          return
+        }
+      }
       const variants = howlsOf(name)
       if (!variants) return
-      const s = SPECS[name]
       // voice limit: the oldest one is silenced
       const list = (active.get(name) ?? []).filter(([h, id]) => h.playing(id))
       while (list.length >= s.voices) {
@@ -363,8 +412,7 @@ export function createAudio(): GameAudio {
       }
       const howl = variants[Math.floor(Math.random() * variants.length)]
       const id = howl.play()
-      howl.volume(s.gain * (opts?.volume ?? 1), id)
-      const rate = (opts?.rate ?? 1) * (1 + (Math.random() * 2 - 1) * s.jitter)
+      howl.volume(gain, id)
       if (rate !== 1) howl.rate(rate, id)
       if (opts?.at) howl.pos(opts.at[0], opts.at[1], opts.at[2], id)
       list.push([howl, id])

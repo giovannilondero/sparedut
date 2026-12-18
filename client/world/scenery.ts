@@ -1,11 +1,9 @@
 /**
  * The contract between the visible world (`client/world.ts`) and each map's scenery.
  *
- * `world.ts` draws by itself everything in the map data: terrain, ramps,
- * buildings (windows, doors, roofs, arcades), blocks by material and `look`, fountains,
- * market stalls, cjars of fen (hay carts) on the jump pads. The scenery adds the map's
- * monuments and decorations (graphics only: nothing you can touch), the backdrop beyond
- * the edges and the menu camera's tour.
+ * The world builds terrain, ramps, town houses and shared props. Each map
+ * builds its landmarks, specialized buildings, backdrop and menu camera path.
+ * Both work from the same collision volumes and contribute to one static batch.
  */
 import type * as THREE from "three"
 import type { MapDef } from "../../shared/map.ts"
@@ -16,6 +14,10 @@ import type { Atlas, Region, SignSpec, WorldTextures } from "./tex.ts"
 
 /** The world's materials: every geometry added to the `Batch` picks one. */
 export type K =
+  | "canne"
+  | "lamiera"
+  | "mattoni"
+  | "ruderi"
   | "pietra"
   | "pietraChiara"
   | "intonaco"
@@ -56,6 +58,8 @@ export interface SceneryKit {
   readonly I: Instances
   /** The map's group: lights and animated objects go here (discarded on map change). */
   readonly root: THREE.Group
+  /** Mouths of chimneys and stove pipes, in world space. */
+  readonly flues?: V[]
   readonly MATS: Readonly<Record<K, THREE.Material>>
   readonly tex: WorldTextures
   readonly atlas: Atlas
@@ -89,7 +93,7 @@ export interface SceneryLive {
 
 export interface Scenery {
   /** The map's monuments and decorations, inside the `bounds`. */
-  build(kit: SceneryKit): SceneryLive | void
+  build(kit: SceneryKit): SceneryLive | void | Promise<SceneryLive | void>
   /** The unreachable backdrop beyond the edges (mountains, hills, trees). */
   backdrop(kit: SceneryKit): THREE.Object3D[]
   /** The menu camera's slow tour: points (closed into a loop) and where it looks. */

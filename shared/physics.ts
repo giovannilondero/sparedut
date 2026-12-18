@@ -68,7 +68,10 @@ export interface PhysicsWorld {
 
 let ready: Promise<void> | null = null
 /** Loads Rapier's WASM once per process. */
-export const initPhysics = () => (ready ??= RAPIER.init())
+export const initPhysics = () => (ready ??= RAPIER.init().catch((error) => {
+  ready = null
+  throw error
+}))
 
 /** Character controller parameters (overridable in tests). */
 export const KCC = { offset: 0.02, autostep: true, snap: 0.35, split: true }
@@ -90,7 +93,7 @@ export function createPhysicsWorld(map: MapDef, tuning: Partial<typeof KCC> = {}
     const base = Math.min(w.y0, w.y1) - 0.5
     const points = new Float32Array([
       w.x0, base, w.z0, w.x1, base, w.z0, w.x0, base, w.z1, w.x1, base, w.z1,
-      w.x0, w.y0, w.z0, w.x1, w.y0, w.z0, w.x0, w.y1, w.z1, w.x1, w.y1, w.z1
+      w.x0, w.y0, w.z0, w.x1, w.axis ? w.y1 : w.y0, w.z0, w.x0, w.axis ? w.y0 : w.y1, w.z1, w.x1, w.y1, w.z1
     ])
     const desc = RAPIER.ColliderDesc.convexHull(points)
     if (desc) world.createCollider(desc.setCollisionGroups(WORLD_GROUPS))

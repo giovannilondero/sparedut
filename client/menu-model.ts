@@ -12,6 +12,7 @@ import type { TrainingStart } from "../shared/training/start.ts"
 import { oneTapRoom, trainingCompleted, trainingStart, type Settings, type TrainingInvitation } from "./settings.ts"
 
 export type CreateOptions = Reached<RoomAccess> & {
+  readonly timeOfDay?: Settings["lastTime"]
   readonly mode: RoomModeId
   readonly map: RoomMapId
   readonly minutes: number
@@ -26,7 +27,7 @@ export type CreateOptions = Reached<RoomAccess> & {
 export type Remembered = Settings
 
 /** The settings form's values: the same form in the menu and in a match. */
-export type FormSetting = "sensitivity" | "fov" | "master" | "music" | "quality" | "crouch" | "autoRes" | "showInfo" | "invertY"
+export type FormSetting = "graphics" | "sensitivity" | "fov" | "master" | "music" | "quality" | "crouch" | "autoRes" | "showInfo" | "invertY"
 
 /** A primary's class as the armoury and the Muster show it: its health, and its speed as a share of the walk. */
 export const classFigures = (s: Strings, primary: PrimaryId): readonly (readonly [label: string, value: string])[] => [
@@ -269,6 +270,10 @@ export class MenuModel {
     this.save()
   }
 
+  chooseTime(time?: Settings["lastTime"]) {
+    this.change("lastTime", time)
+  }
+
   chooseMinutes(minutes: number) {
     this.minutes = minutes
   }
@@ -314,6 +319,7 @@ export class MenuModel {
       mode: this.mode,
       map: this.map,
       minutes: this.minutes,
+      ...(this.remembered.lastTime && { timeOfDay: this.remembered.lastTime }),
       bots: this.bots,
       level: this.level,
       ff: this.ff,

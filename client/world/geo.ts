@@ -39,6 +39,14 @@ const WHITE = new THREE.Color(1, 1, 1)
 /** Collects geometries by material key and finally merges them into one mesh each. */
 export class Batch<K extends string> {
   private parts = new Map<K, THREE.BufferGeometry[]>()
+  private readonly props = new Map<string, Batch<K>>()
+
+  /** Furniture is merged by object so it can leave the scene independently. */
+  prop(name: string) {
+    const batch = new Batch(this.scales, this.ownKeys)
+    this.props.set(name, batch)
+    return batch
+  }
   /** `ownKeys`: materials that always keep their own UVs (atlas). */
   constructor(private readonly scales: Record<K, number>, private readonly ownKeys: readonly K[] = []) {}
 
@@ -46,14 +54,21 @@ export class Batch<K extends string> {
   add(key: K, g: THREE.BufferGeometry, color: THREE.Color = WHITE, ownUV = false): void {
     if (this.ownKeys.includes(key)) ownUV = true
     if (!ownUV || !g.getAttribute("uv")) worldUV(g, this.scales[key])
-    let ng = g.index ? g.toNonIndexed() : g
-    if (ng === g) ng = g.clone()
+    // Retain shared corners and UV seams. Only unindexed primitives need
+    // an identity index to join the same material batch.
+    const ng = g.clone()
+    if (!ng.index) {
+      const count = ng.getAttribute("position").count
+      const indices = count > 65535 ? new Uint32Array(count) : new Uint16Array(count)
+      for (let i = 0; i < count; i++) indices[i] = i
+      ng.setIndex(new THREE.BufferAttribute(indices, 1))
+    }
     for (const name of Object.keys(ng.attributes)) if (name !== "position" && name !== "normal" && name !== "uv") ng.deleteAttribute(name)
     ng.clearGroups()
     const count = ng.getAttribute("position").count
-    const col = new Float32Array(count * 3)
-    for (let i = 0; i < count; i++) col.set([color.r, color.g, color.b], i * 3)
-    ng.setAttribute("color", new THREE.BufferAttribute(col, 3))
+    const col = new THREE.BufferAttribute(new Float32Array(count * 3), 3)
+    for (let i = 0; i < count; i++) col.setXYZ(i, color.r, color.g, color.b)
+    ng.setAttribute("color", col)
     const list = this.parts.get(key) ?? []
     list.push(ng)
     this.parts.set(key, list)
@@ -66,6 +81,22 @@ export class Batch<K extends string> {
       const merged = mergeGeometries(list, false)
       for (const g of list) g.dispose()
       if (!merged) continue
+      // Half-size signed normals and linear tints. Leave HDR lamps in
+      // float and positions/UVs at full precision across long elevations.
+      const { normal, color } = merged.attributes
+      if (normal) {
+        const packed = new Int16Array(normal.array.length)
+        for (let i = 0; i < packed.length; i++) packed[i] = Math.round(Math.max(-1, Math.min(1, normal.array[i])) * 32767)
+        merged.setAttribute("normal", new THREE.BufferAttribute(packed, 3, true))
+      }
+      const tint = new Uint16Array(color.array.length)
+      let i = 0
+      for (; i < tint.length; i++) {
+        const channel = color.array[i]
+        if (channel < 0 || channel > 1) break
+        tint[i] = Math.round(channel * 65535)
+      }
+      if (i === tint.length) merged.setAttribute("color", new THREE.BufferAttribute(tint, 3, true))
       merged.computeBoundingSphere()
       const m = new THREE.Mesh(merged, materials[key])
       m.name = `mondo:${key}`
@@ -74,6 +105,13 @@ export class Batch<K extends string> {
       m.matrixAutoUpdate = false
       out.push(m)
     }
+    for (const [name, batch] of this.props) {
+      for (const mesh of batch.build(materials, opts)) {
+        mesh.userData.prop = name
+        out.push(mesh)
+      }
+    }
+    this.props.clear()
     this.parts.clear()
     return out
   }

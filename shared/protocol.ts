@@ -1,3 +1,4 @@
+import { TIMES, type TimeOfDay } from "./day.ts"
 /**
  * Messages between client and server (JSON over WebSocket).
  * Client messages are validated with zod: the server doesn't trust them.
@@ -12,12 +13,12 @@ import type { GameEvent } from "./sim/events.ts"
 import type { ArsenalValue, FlagState, HillValue, TurretState } from "./sim/schema.ts"
 import type { StormValue } from "./sim/rules.ts"
 import type { CartView, PanelView, PhaseView, PickupView, TrainingView } from "./sim/view.ts"
-import { PRIMARIES, type PrimaryId, type ProjectileKind, type WeaponId } from "./weapons.ts"
+import { PRIMARIES, type Deployable, type PrimaryId, type ProjectileKind, type WeaponId } from "./weapons.ts"
 import { INTERFACE_ACTIONS } from "./training/interface.ts"
 import { isStepId, isStepOf, STATION_IDS, type StepId } from "./training/index.ts"
 import { DEVICES } from "./devices.ts"
 
-export const PROTOCOL_VERSION = 17
+export const PROTOCOL_VERSION = 26
 export const MAX_PLAYERS = 16
 export const SNAPSHOT_EVERY = 2 // ticks: 30 snapshots per second
 /** The longest round trip a client reports, in milliseconds. */
@@ -75,6 +76,7 @@ export const RoomCode = z.string().trim().toUpperCase().length(4)
 
 /** What every `create` carries, whatever its reach. */
 const createRoom = {
+  timeOfDay: z.enum(TIMES).optional(),
   t: z.literal("create"),
   mode: z.enum(ROOM_MODE_IDS as [RoomModeId, ...RoomModeId[]]),
   map: z.enum(ROOM_MAP_IDS as [RoomMapId, ...RoomMapId[]]),
@@ -185,6 +187,7 @@ export type RoomSummary = Reached<Access> & {
 }
 
 export type RoomInfo = RoomSummary & {
+  readonly timeOfDay?: TimeOfDay
   readonly hostId: string
   readonly minutes: number
   readonly level: BotLevel
@@ -194,6 +197,8 @@ export type RoomInfo = RoomSummary & {
 
 /** Another player, compact. */
 export interface SnapOther {
+  /** Indices are local to this snapshot, for hand-to-world transitions. */
+  readonly releasing?: SnapSelf["releasing"]
   readonly id: string
   readonly x: number
   readonly y: number
@@ -218,6 +223,9 @@ export const pickupsOf = (chars: string): PickupView[] => [...chars].map((c) => 
 export const FLAG_BIT = { alive: 1, crouch: 2, grounded: 4, shield: 8, firing: 16, aiming: 32, carrier: 64, sgnape: 128 } as const
 
 export interface SnapSelf {
+  /** Indices in this snapshot's proj array for my own recently launched items.
+   * The first-person hand can display them until release without a second copy in flight. */
+  readonly releasing?: Partial<Record<Deployable, number>>
   readonly body: Body
   readonly seq: number
   readonly hp: number

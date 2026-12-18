@@ -3,6 +3,9 @@
  * body, interpolation of the others, events → sounds and effects, HUD and overlays.
  */
 import * as THREE from "three"
+import { reloadSounds } from "./audio/reload.ts"
+import { roomProfile, footing } from "./audio/soundscape.ts"
+import { footShadows, placeShadows } from "./world/contact.ts"
 import { BOT_LEVEL_IDS, QUICK_CHAT, TEAM_INFO, type BotLevel } from "../shared/folklore.ts"
 import { rayPose } from "../shared/hitbox.ts"
 import { BUTTON, IDLE_INPUT, type PlayerInput } from "../shared/input.ts"
@@ -21,11 +24,15 @@ import type { StationId } from "../shared/training/index.ts"
 import { FRESH_TRAINING, trainingProgressed } from "./settings.ts"
 import { entryChoice, listOnEntry, stationButtonId, stationEntries, stationListHtml } from "./training-menu.ts"
 import { PANEL_HP, PRIMARIES, usesAmmo, WEAPONS, type PrimaryId, type Slot, type WeaponId } from "../shared/weapons.ts"
-import { firstPerson } from "./firstperson.ts"
-import type { Avatar, Fx, GameAudio, MotoseeEngine, P3, SoundName, TurretVisual, Viewmodel, WorldScene } from "./contracts.ts"
+import { firstPerson, stepDistance } from "./firstperson.ts"
+import { drawShot, type ShotEffect } from "./shot-effects.ts"
+import type { Avatar, Release, Fx, GameAudio, MotoseeEngine, P3, SoundName, TurretVisual, Viewmodel, WorldScene } from "./contracts.ts"
 import { Controls, trackedIn } from "./controls.ts"
 import { boardHtml, esc, fmtClock, Hud, rosterHtml } from "./hud.ts"
-import { t } from "./i18n.ts"
+import { lang, t } from "./i18n.ts"
+import { Playback, clipOf, deathCamera, followThrough, killcamCue, KILLCAM_LEAD, KILLCAM_SECONDS, poseOf, shortlist, type Frame, type Clip } from "./replays.ts"
+import { daylightProgress } from "../shared/day.ts"
+import type { LoadingStep } from "./loading.ts"
 import type { Look } from "./looks.ts"
 import type { Menu } from "./menu.ts"
 import type { Connection } from "./connection.ts"
@@ -93,22 +100,27 @@ const PICK_SOUND = {
   lanciafrico: "pickup_lanciafrico"
 } as const satisfies Record<PickupKind, SoundName>
 
-export interface GameDeps {
+export interface Stage {
   readonly renderer: THREE.WebGLRenderer
   /** How a frame reaches the screen: the graphic look (`looks.ts`). */
   readonly look: Look
   readonly scene: THREE.Scene
   readonly camera: THREE.PerspectiveCamera
-  /** The visible world and physics of a map (the world is rebuilt only if it changes). */
-  readonly loadMap: (id: MapId) => { readonly world: WorldScene; readonly physics: PhysicsWorld }
-  readonly audio: GameAudio
+  readonly world: WorldScene
+  readonly physics: PhysicsWorld
   readonly fx: Fx
   readonly viewmodel: Viewmodel
-  /** Whoever hosts the room: the game server or this browser. */
+  readonly createAvatar: (team: Team, name: string, firstPerson?: boolean) => Avatar
+}
+
+export interface GameDeps {
+  readonly canvas: HTMLCanvasElement
+  readonly loadMap: (id: MapId) => Promise<Stage | null>
+  readonly loading: () => LoadingStep
+  readonly audio: GameAudio
   readonly net: Connection
   readonly settings: Settings
   readonly menu: Menu
-  readonly createAvatar: (team: Team, name: string) => Avatar
   readonly saveSettings: () => void
   readonly onLeave: () => void
   /** Leaves the room, and once the host has let go of it starts the home screen's one-tap match (the training's completion screen). */
@@ -119,10 +131,9 @@ export interface GameDeps {
   readonly roomPassword: () => string | null
 }
 
-interface Frame {
-  readonly tick: number
-  readonly players: Map<string, SnapOther>
-}
+const cinemaWords = () => lang() === "it"
+  ? { tour: "Panoramica", best: "Azioni salienti", back: "Indietro", skip: "Salta", kill: "Killcam", respawn: "Rientra ora", keys: "Invio / Spazio" }
+  : { tour: "Viste de mape", best: "Lis miôr azions", back: "Indaûr", skip: "Salte", kill: "Killcam", respawn: "Torne in pîts", keys: "Invio / Spazi" }
 
 const wrapAngle = (a: number) => {
   while (a > Math.PI) a -= 2 * Math.PI
@@ -133,11 +144,14 @@ const wrapAngle = (a: number) => {
 export class Game {
   private hud = new Hud()
   private controls: Controls
-  private predictor: Predictor
-  private world: WorldScene
-  private physics: PhysicsWorld
+  private predictor!: Predictor
+  private stage: Stage | null = null
+  private get world() { return this.stage!.world }
+  private get physics() { return this.stage!.physics }
   /** The map's gates closed (true) or open, as the last snapshot's training says: what prediction collides with and the world draws. */
   private gates: readonly boolean[] = []
+  private nextProbe = 0
+  private inRoom = { enclosed: 0, reflection: 0 }
   /** The station the gates were last closed for (`viewedStation`). */
   private gatesAt: number | null = null
   private room: RoomInfo | null = null
@@ -159,10 +173,8 @@ export class Game {
    * This player's reload under way, as it began: weapon, start (frame time, s), length, and the
    * magazine and reserve it started from; `hensIn` counts the cannon's hens that have gone in, and clucked.
    */
-  private ownReload: { weapon: WeaponId; at: number; seconds: number; mag: number; reserve: number; hensIn: number } | null = null
+  private ownReload: { weapon: WeaponId; at: number; seconds: number; mag: number; reserve: number; hensIn: number; sound: ReturnType<typeof reloadSounds> } | null = null
   private prevFire = false
-  private prevBomb = false
-  private prevMine = false
   /** Predicted Mulin spin-up (ticks), counted as the server does. */
   private localSpin = 0
   /** Seconds since my last shot, for the first-person view (the mitraie's recoil on its tripod). */
@@ -171,10 +183,16 @@ export class Game {
   private turretCooldown = 0
   /** Last time (s) the heal sound played, so it doesn't turn into a barrage. */
   private healSoundAt = 0
+  private ownBody: { avatar: Avatar; shadow: ReturnType<typeof footShadows> } | null = null
+  private readonly releases = new Map<number, Release>()
   /** The others' avatars; `rev`: how far a Motosee in their hands has revved, in ticks, judged from its trigger as the server does. */
-  private avatars = new Map<string, { avatar: Avatar; blob: THREE.Mesh; team: Team; stepAcc: number; last: { x: number; z: number } | null; rev: number }>()
-  /** Real player shadows only on high quality; otherwise a dark disc at their feet. */
+  private avatars = new Map<string, { avatar: Avatar; shadow: ReturnType<typeof footShadows>; team: Team; stepAcc: number; last: { x: number; z: number } | null; rev: number }>()
+  /** High quality adds a dynamic sun shadow to the contact shadows. */
   private dynamicShadows = false
+  // An explosion may precede the interpolated killing pose by several
+  // ticks. Each victim should receive its impulse once, after collapse.
+  private readonly shocks: { at: P3; radius: number; tick: number; victims: Set<string> }[] = []
+  private readonly shotEffects: ShotEffect[] = []
   private snapArrivals: number[] = []
   private names = new Map<string, string>()
   private teams = new Map<string, Team>()
@@ -202,6 +220,7 @@ export class Game {
   private muster = new MusterModel("", () => this.d.settings.primary)
   /** The Muster's frame last drawn (the Muster or joining, for the host or a guest), null while it is not drawn. */
   private musterFrame: string | null = null
+  private loadingStep?: LoadingStep
   /** The single weapon the Muster's primary picker was last drawn for (null: off), undefined before it is drawn. */
   private musterSingle: PrimaryId | null | undefined = undefined
   /** The primary last drawn large in the Muster, null before it is drawn. */
@@ -233,6 +252,7 @@ export class Game {
   private shake = 0
   private aimBlend = 0
   private kickPitch = 0
+  private dayProgress = 0
   private seed = 1
   private lastPhase = ""
   /** Been on the map, alive, since the room was last in its Muster: somebody who has not is not shown a death. */
@@ -245,17 +265,24 @@ export class Game {
   private running = false
   /** The screen held awake while the match is on (`screen-wake.ts`): on every device, where the browser lets it. */
   private readonly wake = new ScreenWake((navigator as { wakeLock?: WakeLocker }).wakeLock)
-  private readonly blobGeo = new THREE.CircleGeometry(0.42, 20).rotateX(-Math.PI / 2)
-  private readonly blobMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.32, depthWrite: false })
-  private readonly deathCam = new THREE.Vector3()
-  private readonly deathLook = new THREE.Vector3()
+  private fallStart: number | null = null
+  private readonly reduced = matchMedia("(prefers-reduced-motion: reduce)")
+  private readonly playback: Playback
+  private film: "tour" | "kill" | "best" | null = null
+  private filmStart = 0
+  private countdown: number | null = null
+  private deathClip: Clip | null = null
+  private highlights: readonly Clip[] = []
 
   constructor(private readonly d: GameDeps) {
-    const stage = d.loadMap(d.settings.lastMap)
-    this.world = stage.world
-    this.physics = stage.physics
-    this.predictor = new Predictor(stage.physics)
-    this.controls = new Controls(d.renderer.domElement, {
+    this.playback = new Playback((team, name) => this.stage!.createAvatar(team, name))
+    $("film-skip").onclick = () => this.cut()
+    $("stage-retry").onclick = () => this.loadStage()
+    $("stage-leave").onclick = () => {
+      this.d.net.send({ t: "leave" })
+      this.d.onLeave()
+    }
+    this.controls = new Controls(d.canvas, {
       onSlot: (slot) => this.selectSlot(slot),
       onLastWeapon: () => this.selectWeapon(this.lastWeapon, "lastWeapon"),
       onWheel: (dir) => this.cycleWeapon(dir),
@@ -270,12 +297,26 @@ export class Game {
     document.addEventListener("contextmenu", (e) => {
       if (this.running && this.controls.device === "touch" && !(e.target as Element).closest?.(".overlay")) e.preventDefault()
     })
-    d.renderer.domElement.addEventListener("click", () => {
+    // Pointer lock sends even a click over the button to the canvas. Use the
+    // press, so lifting a finger or mouse button after the notice cannot skip.
+    const skipPress = (event: MouseEvent) => {
+      if (event.button !== 0 || !this.deathClip) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (this.film === "kill") this.cut()
+    }
+    // Intercept the same event that fires the weapon. A locked mouse can
+    // still deliver mousedown after a cancelled pointerdown.
+    d.canvas.addEventListener("mousedown", skipPress, { capture: true })
+    d.canvas.addEventListener("pointerdown", (event) => {
+      if (event.pointerType !== "mouse") skipPress(event)
+    }, { capture: true })
+    d.canvas.addEventListener("click", () => {
       if (this.running && this.overlay === "none" && !this.chatting && this.takesPointer) this.controls.lock()
     })
     document.addEventListener("pointerlockchange", () => {
       if (!this.running) return
-      const locked = document.pointerLockElement === d.renderer.domElement
+      const locked = document.pointerLockElement === d.canvas
       if (!locked) this.unlockedAt = performance.now()
       // Touch taking over drops the lock: that is no reason to open the match menu.
       if (!locked && !this.controls.touchActive && this.overlay === "none" && !this.chatting && this.snap?.phase.tag === "Live" && !this.trainingEnded) this.openOverlay("pause")
@@ -319,14 +360,13 @@ export class Game {
     this.room = room
     this.me = me
     this.snap = null
-    this.frames = []
+    this.clearCinema()
     this.offset = null
-    const stage = this.d.loadMap(room.map)
-    this.world = stage.world
-    this.physics = stage.physics
+    this.stage = null
+    $("stage-retry").textContent = t().loading.retry
+    $("stage-leave").textContent = t().pause.leave
     // A map's physics may be reused from an earlier room: its gates are set again from the first snapshot.
     this.gates = []
-    this.predictor = new Predictor(stage.physics)
     this.wanted = primaryPicker(room, this.d.settings.primary).chosen
     this.wantedSeq = 0
     this.shownWeapon = null
@@ -337,6 +377,7 @@ export class Game {
     this.entering = false
     this.lastPhase = ""
     this.played = false
+    this.wasAlive = this.seated = false
     this.muster = new MusterModel(me, () => this.d.settings.primary)
     this.muster.room(room)
     this.nextPrimary.reset()
@@ -346,34 +387,95 @@ export class Game {
     this.applySettings()
     this.updateRoster(room)
     this.hud.show(true)
-    this.d.viewmodel.setVisible(true)
     this.openOverlay("none")
     this.controls.inMatch = true
     document.documentElement.classList.add("in-match")
     this.placeTouch()
-    // A room opens on its Muster, and a match already on on the Muster screen until the player
-    // enters: the pointer stays free for its screen, which the first snapshot opens.
-    if (musterScreen(room, me, room.phase).tag !== "closed") return
-    if (!this.choosing) this.controls.lock()
-    this.hud.announce(t().modes[room.mode].name, t().modes[room.mode].rules)
+    this.loadStage()
+  }
+
+  /** The lobby stays live while the selected map, equipment and shaders load.
+   * Each visit has its own MusterModel, even when rejoining the same room. */
+  private loadStage() {
+    const visit = this.muster
+    const room = this.room!
+    const pending = this.d.loadMap(room.map)
+    this.showLoading()
+    void pending.then((stage) => {
+      if (!stage || !this.running || this.muster !== visit) return
+      this.stage = stage
+      this.predictor = new Predictor(stage.physics)
+      stage.world.resetDamage()
+      stage.viewmodel.resetWeapon(this.wanted)
+      stage.viewmodel.setVisible(true)
+      this.showLoading()
+      this.syncPause()
+      // The newest snapshot is authoritative. Never replay a queue of events
+      // or simulate all the time spent loading when a host is already live.
+      const latest = this.snap
+      if (latest) {
+        this.onSnapshot({ ...latest, ev: [] })
+        if (latest.phase.tag === "Over") return this.phaseChanged(latest)
+        this.lastPhase = latest.phase.tag
+      }
+      if (musterScreen(this.room!, this.me, latest?.phase.tag ?? room.phase).tag !== "closed") return
+      if (this.overlay === "none" && !this.choosing) this.controls.lock()
+      this.hud.announce(t().modes[room.mode].name, t().modes[room.mode].rules)
+    }, (error) => {
+      if (!this.running || this.muster !== visit) return
+      console.error("Could not prepare the match", error)
+      this.showLoading()
+    })
+  }
+
+  private showLoading() {
+    const waiting = !this.stage
+    const step = this.d.loading()
+    this.loadingStep = step
+    const strings = t().loading
+    const inLobby = this.inMuster
+    const outside = $("stage-loading")
+    outside.hidden = !waiting || inLobby
+    const label = $(inLobby ? "m-load" : "stage-label")
+    if (waiting && label.textContent !== strings[step]) label.textContent = strings[step]
+    const retry = $(inLobby ? "m-retry" : "stage-retry")
+    retry.hidden = !waiting || step !== "failed"
+    if (!inLobby) return
+    label.hidden = !waiting
+    for (const id of ["m-start", "m-enter", "m-ready", "m-tour"]) {
+      const button = document.getElementById(id) as HTMLButtonElement | null
+      if (button && button.disabled !== waiting) button.disabled = waiting
+    }
+    if (waiting) return
+    const focus = this.muster.view
+    if (focus.tag !== "closed" && focus.focus && document.activeElement?.id === "muster" && this.controls.device !== "touch")
+      document.getElementById(focus.focus)?.focus()
   }
 
   stop() {
     this.running = false
+    this.clearCinema()
+    this.nextProbe = 0
+    this.inRoom = { enclosed: 0, reflection: 0 }
+    this.stage?.world.resetDamage()
+    $("stage-loading").hidden = true
+    this.d.audio.environment(null, 0)
     this.d.audio.disco(null, false)
     this.d.audio.motosees([])
     this.openOverlay("none")
-    for (const a of this.avatars.values()) {
-      this.d.scene.remove(a.avatar.object, a.blob)
-      a.avatar.dispose()
-    }
+    for (const a of this.avatars.values()) this.takeAwayBody(a)
     this.avatars.clear()
+    this.shocks.length = 0
+    if (this.ownBody) this.takeAwayBody(this.ownBody)
+    this.ownBody = null
+    this.shotEffects.length = 0
     this.hud.show(false)
     this.openOverlay("none")
     $<DialogElement>(MENU_PARTS.end[0]).open = false
     $<DialogElement>(MENU_PARTS.muster[0]).open = false
     document.documentElement.classList.remove("in-muster")
-    this.d.viewmodel.setVisible(false)
+    this.stage?.viewmodel.setVisible(false)
+    this.stage = null
     if (document.pointerLockElement) document.exitPointerLock()
     this.controls.track(null)
     this.controls.inMatch = false
@@ -383,7 +485,7 @@ export class Game {
 
   /** Lays the touch controls and the HUD's free area for the canvas and the safe area: on start and on every resize, never per frame. */
   private placeTouch() {
-    const canvas = this.d.renderer.domElement
+    const canvas = this.d.canvas
     this.hud.placeTouch(this.controls.relayout({ width: canvas.clientWidth, height: canvas.clientHeight }, this.hud.safeInsets()))
   }
 
@@ -399,8 +501,13 @@ export class Game {
     return this.running
   }
 
+  get inPlay() {
+    return this.running && !!this.stage && !this.inMuster
+  }
+
   setQuality(q: "bassa" | "media" | "alta") {
     this.dynamicShadows = q === "alta"
+    if (this.ownBody) this.castShadows(this.ownBody.avatar)
     for (const a of this.avatars.values()) this.castShadows(a.avatar)
   }
 
@@ -415,7 +522,7 @@ export class Game {
     const gaps = a.slice(1).map((t, i) => t - a[i])
     const mean = gaps.length ? gaps.reduce((x, y) => x + y, 0) / gaps.length : 0
     const jitter = gaps.length ? Math.sqrt(gaps.reduce((x, y) => x + (y - mean) ** 2, 0) / gaps.length) : 0
-    const corr = this.predictor.corrections
+    const corr = this.stage ? this.predictor.corrections : []
     return {
       ping: this.d.net.rtt,
       tick: this.snap?.tick ?? 0,
@@ -458,8 +565,9 @@ export class Game {
     }
   }
 
-  private readonly takeAwayBody = (a: { avatar: Avatar; blob: THREE.Mesh }) => {
-    this.d.scene.remove(a.avatar.object, a.blob)
+  private readonly takeAwayBody = (a: { avatar: Avatar; shadow: ReturnType<typeof footShadows> }) => {
+    this.stage!.scene.remove(a.avatar.object, a.shadow)
+    a.shadow.material.dispose()
     a.avatar.dispose()
   }
 
@@ -498,10 +606,10 @@ export class Game {
    * screens to click on. A click on the scene around them must leave the pointer free.
    */
   private get takesPointer() {
-    return !this.inMuster && this.snap?.phase.tag !== "Over"
+    return !!this.stage && !this.inMuster && this.snap?.phase.tag !== "Over"
   }
 
-  /** The Muster screen stands in for the world: the HUD's readouts go, and the world is not drawn (`render`). */
+  /** The lobby covers the world except during its map tour. */
   private syncMusterScreen() {
     const open = this.inMuster
     document.documentElement.classList.toggle("in-muster", open)
@@ -511,6 +619,18 @@ export class Game {
   }
 
   private onSnapshot(s: Snapshot) {
+    if (!this.stage) {
+      const changed = this.snap?.phase.tag !== s.phase.tag
+      this.snap = s
+      const pick = this.muster.snapshot(s)
+      if (pick) this.d.net.send(pick)
+      if (changed) {
+        this.syncMusterScreen()
+        if (this.inMuster) this.renderMuster(true)
+        this.showLoading()
+      } else if (this.inMuster) this.drawMusterTick()
+      return
+    }
     this.snapArrivals.push(this.clock.now())
     if (this.snapArrivals.length > 31) this.snapArrivals.shift()
     const now = this.clock.now() / 1000
@@ -521,8 +641,11 @@ export class Game {
     else this.offset += (target - this.offset) * (target > this.offset ? 0.05 : 0.01)
     const players = new Map(s.players.map((p) => [p.id, p]))
     takeAwayDeparted(this.avatars, players, this.takeAwayBody)
-    this.frames.push({ tick: s.tick, players })
-    while (this.frames.length > 40) this.frames.shift()
+    const shots = s.ev.filter(e => e.t === "shot" || e.t === "launch" || e.t === "melee")
+    const frame = { tick: s.tick, players, shots }
+    if (this.deathClip) followThrough(this.deathClip, frame)
+    this.frames.push(frame)
+    while (this.frames.length > KILLCAM_LEAD + 1 || s.tick - this.frames[0].tick > KILLCAM_LEAD) this.frames.shift()
 
     const prev = this.snap
     this.snap = s
@@ -546,6 +669,9 @@ export class Game {
     if (you) {
       const mine = players.get(this.me)
       if (you.alive && !this.wasAlive) {
+        // The last second of an active replay may overlap the spawn shield.
+        if (this.film !== "kill") this.deathClip = null
+        this.fallStart = null
         // Respawn: body and view from the server.
         this.predictor.reset()
         this.predictor.body = you.body
@@ -602,6 +728,7 @@ export class Game {
   private phaseChanged(s: Snapshot) {
     const tag = s.phase.tag
     if (tag === this.lastPhase) return
+    this.cut()
     this.lastPhase = tag
     this.syncMusterScreen()
     if (tag === "Over") {
@@ -614,6 +741,8 @@ export class Game {
     // Joined a match already on: the Muster screen, to choose before entering.
     if (tag === "Live" && this.inMuster) this.renderMuster(true)
     if (tag === "Muster") {
+      this.clearCinema()
+      this.world.resetDamage()
       this.played = false
       if (document.pointerLockElement) document.exitPointerLock()
       if (this.chatting) this.closeChat()
@@ -639,21 +768,22 @@ export class Game {
   }
 
   private event(e: GameEvent) {
-    const { audio, fx } = this.d
+    const { audio } = this.d
+    const { fx } = this.stage!
     const me = this.me
     this.seed++
     switch (e.t) {
       case "shot": {
-        for (let i = 0; i < e.e.length; i++) if (e.hw[i]) fx.impact(e.e[i])
-        if (e.s === me) return
-        const muzzle: P3 = e.o
-        for (const end of e.e) fx.tracer(muzzle, end, e.w)
-        if (WEAPONS[e.w].mode !== "beam") {
-          fx.muzzle(muzzle)
-          this.avatars.get(e.s)?.avatar.flash()
+        for (let i = 0; i < e.e.length; i++) {
+          if (!e.hw[i]) continue
+          const hit = this.world.impact(e.o, e.e[i], e.w)
+          if (hit) fx.impact(hit.point.toArray(), hit, this.physics.raycast)
         }
+        if (e.s === me) return
+        this.shotEffects.push(e)
+        if (this.film === "kill") return
         const snd = SHOT_SOUND[e.w]
-        if (snd) audio.play(snd, { at: muzzle })
+        if (snd) audio.play(snd, { at: e.o, trajectories: e.e })
         return
       }
       case "melee": {
@@ -666,20 +796,37 @@ export class Game {
         return
       }
       case "launch": {
-        if (e.k === "mine") {
-          const at = this.posOf(e.s)
-          if (e.s === me) audio.play("mine_plant")
-          else if (at) audio.play("mine_plant", { at, volume: 0.6 })
+        // The host checks cooldowns, inventory and the active mine limit.
+        // Taps that fail those checks must never animate or make a sound.
+        if (e.k === "mine" || e.k === "sgnape") {
+          const sound = e.k === "mine" ? "mine_plant" : "throw"
+          if (e.s === me) {
+            if (this.film !== "kill" && this.snap?.you?.alive) {
+              this.stage!.viewmodel.deploy(e.k)
+              audio.play(sound)
+            }
+          } else {
+            const at = this.posOf(e.s)
+            this.avatars.get(e.s)?.avatar.deploy(e.k)
+            if (at) audio.play(sound, { at, volume: e.k === "mine" ? 0.6 : 1 })
+          }
           return
         }
         if (e.s === me) return
         const at = this.posOf(e.s)
-        if (at) audio.play(e.k === "frico" ? "launch_frico" : e.k === "gjaline" ? "launch_gjaline" : "throw", { at })
-        this.avatars.get(e.s)?.avatar.flash()
+        if (at) audio.play(e.k === "frico" ? "launch_frico" : "launch_gjaline", { at })
+        this.shotEffects.push({ s: e.s, w: e.k === "gjaline" ? "gjalinis" : "lanciafrico", e: [] })
         return
       }
       case "hit": {
         const at = this.posOf(e.v)
+        const victim = this.avatars.get(e.v)?.avatar
+        if (victim && at && !e.kill && e.v !== me) {
+          const from = e.a ? this.posOf(e.a) : null
+          const yaw = victim.object.rotation.y
+          const side = from ? (from[0] - at[0]) * Math.cos(yaw) - (from[2] - at[2]) * Math.sin(yaw) : 0
+          victim.hit(e.d, side, e.h)
+        }
         if (at) fx.hitPuff([at[0], at[1] + (e.h ? 0.6 : 0.1), at[2]], e.h)
         if (e.a === me && e.v !== me) {
           this.hud.hitmarker(e.kill ? "kill" : e.h ? "head" : "hit")
@@ -700,16 +847,28 @@ export class Game {
         return
       }
       case "kill":
+        if (this.room && !isTraining(this.room.mode) && !this.inMuster && !this.reduced.matches) {
+          const clip = clipOf(this.frames, e, this.teams, this.names)
+          if (clip) this.highlights = shortlist(this.highlights, clip)
+          if (e.v === me) this.deathClip = clipOf(this.frames, e, this.teams, this.names, KILLCAM_LEAD)
+        }
         this.hud.killfeed(e.k, e.v, e.w, e.h, this.names, this.teams, me, this.seed)
         if (e.k === me) audio.play("kill")
         if (e.v === me) {
           audio.play("death")
-          this.d.viewmodel.setVisible(false)
+          this.stage!.viewmodel.setVisible(false)
         }
         return
       case "boom": {
         const down = this.physics.raycast({ x: e.p[0], y: e.p[1] + 0.3, z: e.p[2] }, { x: 0, y: -1, z: 0 }, 4)
-        fx.explosion(e.p, e.k, down ? e.p[1] + 0.3 - down.dist : null)
+        const radius = e.k === "gjaline" ? 4 : 6
+        this.world.blast(e.p, radius, this.physics.raycast)
+        if (this.snap) {
+          const victims = new Set(this.snap.players.filter(p => !(p.f & FLAG_BIT.alive) &&
+            Math.hypot(p.x - e.p[0], p.y - e.p[1], p.z - e.p[2]) < radius + 3).map(p => p.id))
+          if (victims.size) this.shocks.push({ at: e.p, radius, tick: this.snap.tick, victims })
+        }
+        fx.explosion(e.p, e.k, down ? e.p[1] + 0.3 - down.dist : null, down?.normal)
         const hen = e.k === "gjaline"
         audio.play(hen ? "boom_gjaline" : "boom", { at: e.p })
         const b = this.predictor.body
@@ -739,9 +898,12 @@ export class Game {
         if (!door) return
         const at: P3 = [(door.min[0] + door.max[0]) / 2, (door.min[1] + door.max[1]) / 2, (door.min[2] + door.max[2]) / 2]
         const broken = e.a === "broken"
-        fx.splinters(at, broken)
+        // Each pellet already threw material at its exact contact. Reserve
+        // the wider shower for a breach or a blow with a hand tool.
+        const weapon = this.snap?.players.find((p) => p.id === e.s)?.w
+        if (broken || weapon === "mescul" || weapon === "motosee" || weapon === "panel") fx.splinters(at, broken, door.min[1])
         audio.play(broken ? "door_break" : "door_hit", { at })
-        if (broken) this.hud.announce(t().game.doorBroken(this.names.get(e.s) ?? "?"), t().game.doorSub)
+        if (broken && !door.furniture) this.hud.announce(t().game.doorBroken(this.names.get(e.s) ?? "?"), t().game.doorSub)
         return
       }
       case "panel": {
@@ -807,23 +969,23 @@ export class Game {
         return
       }
       case "spawn":
-        if (e.s === me) {
+        if (e.s === me && this.film !== "kill") {
           audio.play("respawn")
-          this.d.viewmodel.setVisible(true)
-          this.d.viewmodel.setWeapon(this.wanted)
+          this.stage!.viewmodel.setVisible(true)
+          this.stage!.viewmodel.resetWeapon(this.wanted)
         }
         return
       case "reload":
         if (e.s === me) {
           const seconds = WEAPONS[e.w].reloadTicks / 60
           const ammo = this.you()?.arsenal.ammo[e.w]
-          this.ownReload = ammo ? { weapon: e.w, at: this.time, seconds, mag: ammo.mag, reserve: ammo.reserve, hensIn: 0 } : null
+          this.ownReload = ammo ? {
+            weapon: e.w, at: this.time, seconds, mag: ammo.mag, reserve: ammo.reserve, hensIn: 0,
+            sound: reloadSounds(e.w, audio, ammo)
+          } : null
+        } else {
+          this.avatars.get(e.s)?.avatar.reload(e.w, reloadSounds(e.w, audio))
         }
-        else {
-          const at = this.posOf(e.s)
-          if (at) audio.play("reload", { at, volume: 0.7 })
-        }
-        if (e.s === me) audio.play("reload")
         return
       case "streak":
         this.hud.streak(this.names.get(e.s) ?? "?", e.n)
@@ -902,6 +1064,7 @@ export class Game {
 
   /** Changes the weapon in hand; `how` the player chose it, which a training's current step may need to hear (an interface step). */
   private selectWeapon(id: WeaponId, how: InterfaceAction) {
+    if (!this.stage) return
     const you = this.you()
     if (!you || !owned(you.arsenal, id) || id === this.wanted) return
     // Ahead of the input that carries the new weapon. Only a training takes it.
@@ -933,6 +1096,17 @@ export class Game {
 
   /** A key pressed or released. Says whether the press was the game's own, not also the browser's: Tab when it shows the scoreboard. */
   private key(code: string, down: boolean): boolean {
+    // Consume these presses during the notice too. Holding Return must
+    // neither open chat nor dismiss the replay when it appears.
+    if (down && !this.chatting && this.overlay === "none" && this.deathClip && (code === "Enter" || code === "NumpadEnter" || code === "Space")) {
+      if (this.film === "kill") this.cut()
+      return true
+    }
+    if (this.film && down && !this.chatting && code === "Escape") {
+      this.cut()
+      return true
+    }
+    if (!this.stage && !this.inMuster) return false
     if (this.running && this.inMuster && down && this.controls.device === "pad") this.musterPad(code)
     // The Muster's screen takes the keys: its own controls, its own chat.
     if (!this.running || this.chatting || this.inMuster) return false
@@ -962,6 +1136,10 @@ export class Game {
     }
     // Enter presses a menu's button: chat and phrases open only over the match itself.
     const playing = this.controls.active && this.overlay === "none"
+    if (code === "KeyI" && playing && this.you()?.alive && !this.film && !this.quickOpen && this.mounted() < 0) {
+      this.stage!.viewmodel.inspect(this.d.audio)
+      return true
+    }
     if (code === "KeyV" && playing) this.toggleQuick(!this.quickOpen)
     if ((code === "Enter" || code === "KeyT") && playing) this.openChat()
     // The armoury opens only where the primary can change: in a training.
@@ -997,7 +1175,7 @@ export class Game {
 
   /** Options on the gamepad: opens the match menu, or closes it (one step at a time, like Esc). */
   private padPause() {
-    if (!this.running || this.chatting || this.inMuster) return
+    if (!this.stage || !this.running || this.chatting || this.inMuster) return
     if (this.overlay === "none") {
       if (document.pointerLockElement) document.exitPointerLock()
       this.openOverlay("pause")
@@ -1061,7 +1239,7 @@ export class Game {
     if (which === "loadout" && previous !== "loadout") this.loadoutFrom = previous === "pause" ? "pause" : "none"
     this.overlay = which
     if (which === "settings" && previous !== "settings") {
-      // The same form as the main menu: same controls, saved and applied immediately.
+      // Keep the same controls and any pending graphics reminder across both menus.
       this.drawMenu(MENU_PARTS.settings[1], t().static.settings, `<div id="settings-slot" class="overlay-body"></div><div class="row overlay-actions"><button id="st-back">${t().static.back}</button></div>`)
       $("settings-slot").append($("settings-form"))
       $("st-back").onclick = () => this.openOverlay("pause")
@@ -1148,7 +1326,7 @@ export class Game {
    * stepping and this client stops predicting. A room on the game server never pauses.
    */
   private syncPause() {
-    const paused = this.running && this.room?.reach === "offline" && (this.overlay !== "none" || document.hidden)
+    const paused = this.running && this.room?.reach === "offline" && (this.overlay !== "none" || document.hidden || (!this.stage && isTraining(this.room.mode)))
     if (paused === this.clock.paused) return
     if (paused) this.clock.pause()
     else this.clock.resume()
@@ -1410,7 +1588,7 @@ export class Game {
     if (group && group.value !== chosen) group.value = chosen
     const s = t()
     const tile = view.picker.tiles.find((x) => x.primary === chosen)!
-    $("m-chosen").innerHTML = `<span class="tag">${s.muster.primary}</span><b>${s.weapons[chosen].name}</b><span class="blurb">${s.weapons[chosen].blurb}</span>${classBarsHtml(tile)}`
+    $("m-chosen").innerHTML = `<img class="gear-art" alt="" src="/catalog/${chosen}.webp"><span class="tag">${s.muster.primary}</span><b>${s.weapons[chosen].name}</b><span class="blurb">${s.weapons[chosen].blurb}</span>${classBarsHtml(tile)}`
   }
 
   /**
@@ -1525,7 +1703,11 @@ export class Game {
           <section class="mu-chat" aria-labelledby="m-h-chat"><h3 id="m-h-chat">${m.chat}</h3><div class="mu-chat-log" id="m-chat-log" role="log"></div><input id="m-chat" maxlength="120" placeholder="${m.chatPlaceholder}" aria-label="${m.chat}" /></section>
         </aside>
       </div>
-      <div class="mu-foot">${foot}</div>`)
+      <div class="mu-foot">
+        <span id="m-load" role="status" hidden></span><button id="m-retry" hidden>${s.loading.retry}</button>${foot}<button id="m-tour" class="film-action"${joining || this.reduced.matches ? " hidden" : ""}>${cinemaWords().tour}</button></div>`)
+    $("m-retry").onclick = () => this.loadStage()
+    $("m-tour").onclick = () => { if (this.stage) this.toggleFilm("tour") }
+    this.showLoading()
     const el = $(MENU_PARTS.muster[1])
     this.bindCopy("m", room)
     this.renderMusterChat()
@@ -1548,14 +1730,16 @@ export class Game {
     }
     if (a.tag === "joining") {
       $("m-enter").onclick = () => {
+        if (!this.stage) return
         send(this.muster.enter())
         // Still inside the press: the one moment the browser grants the pointer lock the match needs.
         this.controls.lock()
       }
-    } else $("m-ready").onclick = () => send(this.muster.toggleReady())
+    } else $("m-ready").onclick = () => { if (this.stage) send(this.muster.toggleReady()) }
     if (host) this.bindBotTools(el, "m")
     if (a.tag === "muster" && host) {
       $("m-start").onclick = () => {
+        if (!this.stage) return
         const start = this.muster.start()
         if (!start) return
         this.d.net.send(start.send)
@@ -1681,7 +1865,8 @@ export class Game {
       const color = winner === "pari" ? "var(--gold)" : typeof winner === "object" ? (this.won(winner) ? "var(--gold)" : "#9fd0ff") : TEAM_INFO[winner].color
       this.drawMenu(MENU_PARTS.end[1], title, `
       <div class="overlay-body"><div id="e-results"></div><p class="muted end-restart" id="e-restart"></p></div>
-      <div class="row overlay-actions"><button id="e-leave">${en.leave}</button><button id="e-again" class="primary"${host ? "" : " hidden"}>${en.again}</button></div>`, "end-title", color)
+      <div class="row overlay-actions"><button id="e-reel" class="film-action"${this.highlights.length && !this.reduced.matches ? "" : " hidden"}>${cinemaWords().best}</button><button id="e-leave">${en.leave}</button><button id="e-again" class="primary"${host ? "" : " hidden"}>${en.again}</button></div>`, "end-title", color)
+      $("e-reel").onclick = () => this.toggleFilm("best")
       $("e-leave").onclick = () => {
         this.d.net.send({ t: "leave" })
         this.d.onLeave()
@@ -1737,7 +1922,8 @@ export class Game {
     let buttons = c.buttons()
     const you = this.you()
     // Outside a live match (the Muster, the results) nobody moves or fires.
-    const over = this.snap?.phase.tag !== "Live" || this.inMuster
+    // Keep acknowledging the simulation, with neutral commands while watching.
+    const over = this.snap?.phase.tag !== "Live" || this.inMuster || this.deathClip !== null
     if (over || this.overlay !== "none") buttons = 0
     // At the turret the view stays within the arc the gun can turn through.
     const turret = you?.alive ? this.mounted() : -1
@@ -1778,13 +1964,18 @@ export class Game {
     const after = this.predictor.body
     if (before && after) {
       if (before.grounded && !after.grounded && after.vy > MOVE.jump * 0.8 && !this.predictor.launched) this.d.audio.play("jump", { volume: 0.5 })
-      if (!this.wasGrounded && after.grounded && before.vy < -6) this.d.audio.play("land", { volume: Math.min(1, -before.vy / 16) })
+      if (!this.wasGrounded && after.grounded && before.vy < -6) {
+        const volume = Math.min(1, -before.vy / 16)
+        this.d.audio.play("land", { volume })
+        this.d.audio.play("step", { volume, rate: .82, floor: this.floor(after) })
+        this.stepAcc = 0
+      }
       this.wasGrounded = after.grounded
       if (after.grounded) {
         this.stepAcc += Math.hypot(after.x - before.x, after.z - before.z)
-        if (this.stepAcc > (after.crouch ? 3.5 : 2.3)) {
+        if (this.stepAcc > stepDistance(after.crouch)) {
           this.stepAcc = 0
-          this.d.audio.play("step", { volume: after.crouch ? 0.15 : 0.35, rate: 0.9 + Math.random() * 0.2 })
+          this.d.audio.play("step", { floor: this.floor(after), volume: after.crouch ? 0.15 : 0.35, rate: 0.9 + Math.random() * 0.2 })
         }
       }
     }
@@ -1819,23 +2010,14 @@ export class Game {
         }
       }
     }
-    const bomb = (buttons & BUTTON.bomb) !== 0
-    const bombEdge = bomb && !this.prevBomb
-    this.prevBomb = bomb
-    if (bombEdge && you.arsenal.bombs > 0) {
-      this.d.viewmodel.throwBomb()
-      this.d.audio.play("throw")
-    }
-    const mine = (buttons & BUTTON.mine) !== 0
-    if (mine && !this.prevMine && you.arsenal.mines > 0) this.d.viewmodel.throwBomb()
-    this.prevMine = mine
   }
 
   private localShot(id: WeaponId, input: PlayerInput) {
-    const { audio, fx, viewmodel } = this.d
+    const { audio } = this.d
+    const { viewmodel } = this.stage!
     const physics = this.physics
     const def = WEAPONS[id]
-    viewmodel.fire()
+    viewmodel.fire(audio)
     this.sinceShot = 0
     this.kickPitch += def.kick
     this.controls.rumble(def.kick * 4, 0.15 + def.kick * 3, def.mode === "melee" ? 90 : 60)
@@ -1864,15 +2046,14 @@ export class Game {
         const hit = rayPose(eye, dir, { x: p.x, y: p.y, z: p.z, crouch: (p.f & FLAG_BIT.crouch) !== 0 })
         if (hit && hit.dist < reach) reach = hit.dist
       }
-      const muzzle = this.muzzle()
-      fx.tracer([muzzle.x, muzzle.y, muzzle.z], [eye.x + dir.x * reach, eye.y + dir.y * reach, eye.z + dir.z * reach], id)
+      this.shotEffects.push({ s: this.me, w: id, e: [[eye.x + dir.x * reach, eye.y + dir.y * reach, eye.z + dir.z * reach]] })
       return
     }
     audio.play(SHOT_SOUND[id] ?? "shot_mandi")
     const b = this.predictor.body
     if (!b) return
     const eye = { x: b.x, y: b.y + this.eye, z: b.z }
-    const muzzle = this.muzzle()
+    const ends: P3[] = []
     const aiming = (input.buttons & BUTTON.aim) !== 0
     const spread = aiming ? def.spread.aimed : Math.hypot(b.vx, b.vz) > 1.5 ? def.spread.moving : def.spread.still
     for (let i = 0; i < def.pellets; i++) {
@@ -1886,15 +2067,9 @@ export class Game {
         if (hit && hit.dist < reach) reach = hit.dist
       }
       const end: P3 = [eye.x + dir.x * reach, eye.y + dir.y * reach, eye.z + dir.z * reach]
-      fx.tracer([muzzle.x, muzzle.y, muzzle.z], end, id)
+      ends.push(end)
     }
-    fx.muzzle([muzzle.x, muzzle.y, muzzle.z])
-  }
-
-  /** Where my shots leave from: the mitraie's own muzzle on a turret, the carried weapon's otherwise. */
-  private muzzle() {
-    const turret = this.mounted()
-    return turret >= 0 ? this.world.turretMuzzle(turret, new THREE.Vector3()) : this.d.viewmodel.muzzleWorld(new THREE.Vector3())
+    this.shotEffects.push({ s: this.me, w: id, e: ends })
   }
 
   // ---------------------------------------------------------------- interpolation
@@ -1929,17 +2104,148 @@ export class Game {
     }
   }
 
+  private floor({ x, y, z }: { x: number; y: number; z: number }) {
+    const contact = this.world.underfoot([x, y, z])
+    return footing(this.physics.map, [x, y, z], contact?.surface, contact?.scan)
+  }
+
+  private clearCinema() {
+    this.cut()
+    this.frames = []
+    this.deathClip = null
+    this.highlights = []
+    this.countdown = null
+    this.fallStart = null
+  }
+
+  private cut() {
+    if (!this.film) return
+    if (this.film === "kill") {
+      this.deathClip = null
+      this.stage!.viewmodel.resetWeapon(this.wanted)
+      this.shownWeapon = this.wanted
+      this.controls.releaseAll()
+      this.controls.buttons()
+      if (this.snap?.you?.alive) this.d.audio.play("respawn")
+    }
+    const action = this.film === "kill" ? null : document.getElementById(this.film === "tour" ? "m-tour" : "e-reel")
+    if (action) action.textContent = this.film === "tour" ? cinemaWords().tour : cinemaWords().best
+    this.film = null
+    $("cinema").hidden = true
+    delete document.documentElement.dataset.film
+    this.playback.reset()
+  }
+
+  private toggleFilm(kind: NonNullable<Game["film"]>) {
+    if (this.film) return this.cut()
+    if (this.reduced.matches) return
+    this.film = kind
+    this.filmStart = this.clock.now() / 1000
+    const words = cinemaWords()
+    const skip = $("film-skip")
+    skip.hidden = kind !== "kill"
+    if (kind === "kill") this.controls.releaseAll()
+    document.documentElement.dataset.film = kind
+    $("cinema").hidden = false
+    if (kind !== "kill") {
+      const action = $(kind === "tour" ? "m-tour" : "e-reel")
+      action.textContent = words.back
+      action.focus({ preventScroll: true })
+    }
+  }
+
+  private direct(s: Snapshot | null, fallAge: number) {
+    if (!s || this.reduced.matches || document.hidden) {
+      this.deathClip = null
+      return this.cut()
+    }
+    const phase = s.phase
+    const you = s.you
+    // Use only time that the host already reserves for its countdown.
+    // Quick starts, late joins and training go straight to play.
+    if (phase.tag === "Muster" && this.inMuster && this.countdown !== phase.starts) {
+      this.countdown = phase.starts
+      if (phase.starts === null && this.film === "tour") this.cut()
+      if (phase.starts && phase.starts - s.tick > 300 && !this.film && document.activeElement?.id !== "m-chat") this.toggleFilm("tour")
+    }
+    // Cut early on a delayed connection rather than consuming all of the shield.
+    const replay = phase.tag === "Live" && you && (!you.alive || you.shield > 20) && this.played && !this.inMuster && !this.boardOpen && !this.chatting && this.overlay === "none"
+    if (this.deathClip && !this.film) {
+      const cue = killcamCue(fallAge, s.tick - this.deathClip.end)
+      if (!replay || you.alive || cue === "discard") this.deathClip = null
+      else if (cue === "play") this.toggleFilm("kill")
+    }
+    const kind = this.film
+    if (!kind) return
+    const camera = this.stage!.camera
+    const elapsed = Math.max(0, this.time - this.filmStart)
+    const words = cinemaWords()
+    let label = words[kind]
+    let subject: string
+    let progress: number
+    let pov: ReturnType<Playback["killcam"]> | undefined
+    if (kind === "tour") {
+      if (phase.tag !== "Muster" || !this.inMuster || elapsed > 5 || (phase.starts && phase.starts - s.tick < 120)) return this.cut()
+      progress = elapsed / 5
+      subject = t().maps[this.physics.map.id].name
+      camera.fov = 67 - 9 * THREE.MathUtils.smoothstep(progress, 0, 1)
+      camera.updateProjectionMatrix()
+      this.world.menuCamera(1.5 + 9 * progress, camera)
+    } else if (kind === "best") {
+      const index = Math.floor(elapsed / 2.85)
+      const clip = this.highlights[index]
+      if (!clip || phase.tag !== "Over") return this.cut()
+      progress = elapsed / 2.85 - index
+      this.playback.draw(clip, progress, camera, this.physics.raycast)
+      label += "  ·  " + (index + 1) + " / " + this.highlights.length
+      subject = clip.names.join("  ›  ")
+    } else {
+      const clip = this.deathClip
+      if (!clip || !replay || elapsed >= KILLCAM_SECONDS) return this.cut()
+      progress = elapsed / KILLCAM_SECONDS
+      const { settings, audio } = this.d
+      const { viewmodel } = this.stage!
+      pov = this.playback.killcam(clip, elapsed, camera, this.physics.raycast, viewmodel, settings.fov, this.physics.map.turrets)
+      const { shot, view } = pov
+      if (shot) {
+        const sound = shot.t === "shot" ? SHOT_SOUND[shot.w] : shot.t === "melee" ? (shot.hit ? "melee_hit" : "melee_swing")
+          : shot.k === "frico" ? "launch_frico" : shot.k === "gjaline" ? "launch_gjaline" : shot.k === "mine" ? "mine_plant" : "throw"
+        if (sound) audio.play(sound)
+      }
+      subject = clip.names[0] + "  ·  " + t().weapons[view.inHand].name
+      const key = this.controls.device === "touch" ? "" : "  ·  " + (this.controls.device === "pad" ? "✕" : words.keys)
+      const button = $("film-skip"), timer = $("film-respawn")
+      const action = (you.alive ? words.respawn : words.skip) + key
+      const countdown = you.alive || this.room?.mode === "tampieste" ? "" : t().hud.respawnIn(Math.ceil(you.respawn / 60))
+      if (button.textContent !== action) button.textContent = action
+      if (timer.textContent !== countdown) timer.textContent = countdown
+      button.classList.toggle("primary", you.alive)
+    }
+    const title = $("film-label"), names = $("film-names")
+    if (title.textContent !== label) title.textContent = label
+    if (names.textContent !== subject) names.textContent = subject
+    $("film-progress").style.transform = "scaleX(" + progress + ")"
+    return pov
+  }
+
   // ---------------------------------------------------------------- frame
 
   frame(dt: number, t: number) {
     if (!this.running) return
     this.time = this.clock.now() / 1000
-    const { camera, audio, viewmodel, fx, settings } = this.d
+    if (!this.stage) {
+      this.controls.poll(dt, false)
+      this.hud.layFor(this.controls.device)
+      if (this.loadingStep !== this.d.loading()) this.showLoading()
+      return
+    }
+    const { audio, settings } = this.d
+    const { camera, viewmodel, fx } = this.stage
     const world = this.world
     if (this.offset !== null) this.renderTick = this.time * 60 + this.offset - INTERP_TICKS
 
     const paused = this.clock.paused
-    this.controls.poll(dt, this.overlay === "none" && !this.chatting && this.snap?.phase.tag === "Live" && !this.trainingEnded)
+    this.controls.poll(dt, this.film !== "kill" && this.overlay === "none" && !this.chatting && this.snap?.phase.tag === "Live" && !this.trainingEnded)
     // Paused: no commands, no prediction, and the paused time never reaches the fixed tick.
     if (!paused) {
       this.acc += Math.min(dt, 0.25)
@@ -1954,57 +2260,56 @@ export class Game {
     const you = s?.you ?? null
     const myTeam = this.teams.get(this.me)
 
-    // The others' avatars, and the Motosees in hand.
+    // The full local ragdoll is visible only during the death camera.
+    const showFall = you && !you.alive && this.played
+    const localAvatar = this.avatars.get(this.me)
+    if (!showFall && localAvatar) {
+      this.takeAwayBody(localAvatar)
+      this.avatars.delete(this.me)
+    }
+    this.releases.clear()
+    while (s && this.shocks.length && s.tick - this.shocks[0].tick > 16) this.shocks.shift()
     const engines: MotoseeEngine[] = []
     if (s) {
       for (const p of s.players) {
-        if (p.id === this.me) continue
+        const local = p.id === this.me
+        if (local && !showFall) continue
         let entry = this.avatars.get(p.id)
         if (!entry) {
           const team = this.teams.get(p.id) ?? "benandanti"
-          const avatar = this.d.createAvatar(team, this.names.get(p.id) ?? "?")
+          const avatar = this.stage!.createAvatar(team, this.names.get(p.id) ?? "?")
           this.castShadows(avatar)
-          const blob = new THREE.Mesh(this.blobGeo, this.blobMat)
-          blob.renderOrder = 1
-          this.d.scene.add(avatar.object, blob)
-          entry = { avatar, blob, team, stepAcc: 0, last: null, rev: 0 }
+          const shadow = footShadows()
+          this.stage!.scene.add(avatar.object, shadow)
+          entry = { avatar, shadow, team, stepAcc: 0, last: null, rev: 0 }
           this.avatars.set(p.id, entry)
         }
         const q = this.interpolated(p.id) ?? p
-        entry.avatar.setLabelVisible(entry.team === myTeam)
-        entry.avatar.update(dt, {
-          x: q.x,
-          y: q.y,
-          z: q.z,
-          yaw: q.yaw,
-          pitch: q.pitch,
-          vx: q.vx,
-          vz: q.vz,
-          crouch: (q.f & FLAG_BIT.crouch) !== 0,
-          grounded: (q.f & FLAG_BIT.grounded) !== 0,
-          alive: (q.f & FLAG_BIT.alive) !== 0,
-          weapon: q.w,
-          firing: (q.f & FLAG_BIT.firing) !== 0,
-          shield: (q.f & FLAG_BIT.shield) !== 0,
-          carrier: (q.f & FLAG_BIT.carrier) !== 0,
-          sgnape: (q.f & FLAG_BIT.sgnape) !== 0
-        })
-        entry.blob.visible = !this.dynamicShadows && (q.f & FLAG_BIT.alive) !== 0
-        if (entry.blob.visible) {
-          // The disc sits on the ground under the feet: it shrinks while airborne.
-          const ground = this.physics.raycast({ x: q.x, y: q.y + 0.3, z: q.z }, { x: 0, y: -1, z: 0 }, 12)
-          const gy = ground ? q.y + 0.3 - ground.dist : q.y
-          const h = Math.max(0, q.y - gy)
-          entry.blob.position.set(q.x, gy + 0.03, q.z)
-          entry.blob.scale.setScalar(Math.max(0.3, 1 - h * 0.12))
+        entry.avatar.setLabelVisible(!local && entry.team === myTeam)
+        const pose = poseOf(q, this.physics.raycast)
+        entry.avatar.update(paused ? 0 : dt, local ? { ...pose, alive: false } : pose)
+        if (entry.avatar.fallenAt) {
+          for (const wave of this.shocks) if (wave.victims.delete(p.id)) entry.avatar.shock(wave.at, wave.radius)
         }
+        if (local) {
+          entry.shadow.visible = false
+          continue
+        }
+        const held = entry.avatar.release
+        const index = held && p.releasing?.[held.kind]
+        if (held && index != null) this.releases.set(index, held)
+        entry.shadow.visible = (q.f & FLAG_BIT.alive) !== 0
+        if (entry.shadow.visible) placeShadows(entry.shadow, entry.avatar, this.physics.raycast, this.dynamicShadows)
         if (entry.last && q.f & FLAG_BIT.grounded && q.f & FLAG_BIT.alive) {
-          entry.stepAcc += Math.hypot(q.x - entry.last.x, q.z - entry.last.z)
-          if (entry.stepAcc > 2.4) {
+          const crouched = (q.f & FLAG_BIT.crouch) !== 0
+          const moved = Math.hypot(q.x - entry.last.x, q.z - entry.last.z)
+          entry.stepAcc = moved > 5 ? 0 : entry.stepAcc + moved
+          if (entry.stepAcc > stepDistance(crouched)) {
             entry.stepAcc = 0
-            audio.play("step", { at: [q.x, q.y, q.z], volume: 0.5, rate: 0.85 + Math.random() * 0.3 })
+            if (Math.hypot(q.x - camera.position.x, q.y - camera.position.y, q.z - camera.position.z) < 26)
+              audio.play("step", { floor: this.floor(q), at: [q.x, q.y, q.z], volume: crouched ? 0.23 : 0.5, rate: 0.88 + Math.random() * 0.24 })
           }
-        }
+        } else entry.stepAcc = 0
         entry.last = { x: q.x, z: q.z }
         // A Motosee in hand is heard by everybody: idling, revving while the trigger is held, then cutting.
         const firing = (q.f & FLAG_BIT.firing) !== 0
@@ -2019,7 +2324,7 @@ export class Game {
     const c = this.controls
     this.kickPitch *= Math.exp(-dt * 9)
     const turret = you?.alive ? this.mounted() : -1
-    const aiming = c.isHeld("aim") && !!you?.alive
+    const aiming = c.isHeld("aim") && !!you?.alive && !this.ownReload
     this.aimBlend += ((aiming ? 1 : 0) - this.aimBlend) * Math.min(1, dt * 12)
     const reload = this.ownReload
     // The reload is over once its time has run out and the server has finished it too (its magazine is then the new one).
@@ -2048,6 +2353,7 @@ export class Game {
       engines.push({ id: this.me, at: null, rev, cutting: rev >= 1 && this.prevFire })
     }
     audio.motosees(engines)
+    if (own && reloadProgress !== null && view.inHand === own.weapon) own.sound(reloadProgress)
     if (this.ownReload && view.hensIn > this.ownReload.hensIn) {
       audio.play("cluck_gjaline")
       this.ownReload.hensIn = view.hensIn
@@ -2058,13 +2364,13 @@ export class Game {
     if (you?.arsenal.sgnape) camera.fov += Math.sin(t * 2.3) * 2
     camera.updateProjectionMatrix()
     c.zoomScale = view.lookScale
-    this.hud.scope(view.scope)
-    viewmodel.setVisible(view.drawWeapon)
 
     const b = this.predictor.body
     // On a turret the eye sits in the seat for this frame's look; on foot, between the last two predicted ticks.
     const seat = view.mitraie?.seat
     const drawn = seat ? { x: seat[0], y: seat[1], z: seat[2] } : this.predictor.render(this.acc / DT)
+    if (showFall) this.fallStart ??= this.time
+    const fallAge = this.fallStart === null ? 0 : this.time - this.fallStart
     if (you?.alive && b && drawn) {
       this.eye += ((b.crouch ? EYE_CROUCH : EYE_STAND) - this.eye) * Math.min(1, dt * 14)
       const sm = this.predictor.smooth
@@ -2078,24 +2384,50 @@ export class Game {
       const roll = you.arsenal.sgnape > 0 ? Math.sin(t * 1.7) * 0.06 : 0
       camera.rotation.set(c.pitch + this.kickPitch, c.yaw, roll, "YXZ")
     } else if (you && b) {
-      // When dead: the camera rises and looks at whoever made frico of you.
-      const killer = you.killer ? this.interpolated(you.killer) : null
-      this.deathLook.set(killer?.x ?? b.x, (killer?.y ?? b.y) + 1.2, killer?.z ?? b.z - 1)
-      camera.position.lerp(this.deathCam.set(b.x, b.y + 4.5, b.z), Math.min(1, dt * 2))
-      camera.lookAt(this.deathLook)
+      deathCamera(camera, b, this.avatars.get(this.me)?.avatar.fallenAt ?? null, c.yaw, fallAge, this.physics.raycast, this.reduced.matches)
     }
+    const pov = this.direct(s, fallAge)
     camera.updateMatrixWorld()
+    // Match the exact interpolated, corrected eye origin. Neither the
+    // authoritative body from the previous snapshot nor camera shake
+    // should displace a boot that has planted on a stair.
+    if (b && drawn && you?.alive && myTeam && !seat && !this.film) {
+      if (!this.ownBody) {
+        const avatar = this.stage.createAvatar(myTeam, "", true)
+        const shadow = footShadows()
+        this.castShadows(avatar)
+        this.stage.scene.add(avatar.object, shadow)
+        this.ownBody = { avatar, shadow }
+      }
+      const { avatar, shadow } = this.ownBody
+      avatar.object.visible = true
+      avatar.setTeam(myTeam)
+      const sm = this.predictor.smooth
+      avatar.update(paused ? 0 : dt, {
+        ...b, x: drawn.x + sm.x + .06 * Math.sin(c.yaw), y: drawn.y + sm.y, z: drawn.z + sm.z + .06 * Math.cos(c.yaw),
+        yaw: c.yaw, pitch: c.pitch, weapon: inHand, aiming, firing: this.prevFire, alive: true,
+        surface: this.physics.raycast, shield: false, carrier: false, sgnape: false
+      })
+      if (b.grounded) placeShadows(shadow, avatar, this.physics.raycast, this.dynamicShadows)
+      else shadow.visible = false
+    } else if (this.ownBody) {
+      this.ownBody.avatar.object.visible = this.ownBody.shadow.visible = false
+    }
+    this.hud.scope(pov?.view.scope ?? view.scope)
+    if (!pov) viewmodel.setVisible(view.drawWeapon)
+    if (you?.alive || pov) viewmodel.illuminate(dt, world.light, this.physics.raycast)
 
     const lookDx = c.lookDx
     const lookDy = c.lookDy
     c.lookDx = 0
     c.lookDy = 0
-    if (you) {
+    if (you && !pov) {
       if (this.shownWeapon !== inHand) {
         this.shownWeapon = inHand
         viewmodel.setWeapon(inHand)
       }
-      viewmodel.update(dt, {
+      viewmodel.update(paused ? 0 : dt, {
+        trace: view.drawWeapon ? this.physics.raycast : undefined,
         speed: b ? Math.hypot(b.vx, b.vz) : 0,
         grounded: b?.grounded ?? true,
         aiming,
@@ -2107,6 +2439,8 @@ export class Game {
         spin: def.spinTicks > 0 ? this.localSpin / def.spinTicks : 0,
         henAtMouth: view.henAtMouth,
         reloadHens: view.reloadHens,
+        mag: own?.weapon === inHand ? own.mag : (this.localMag ?? you.arsenal.ammo[inHand].mag),
+        reloadRounds: own?.weapon === inHand ? Math.min(def.magazine - own.mag, own.reserve) : 0,
         reload: own?.weapon === inHand ? reloadProgress : null
       })
     }
@@ -2122,7 +2456,14 @@ export class Game {
         const carrier = f.by === this.me && b ? { x: b.x, y: b.y, z: b.z } : this.interpolated(f.by)
         return { pos: carrier ? [carrier.x, carrier.y + 2.1, carrier.z] : bases[team], state: "carried" }
       }
-      world.update(dt, t, {
+      if (s.phase.tag === "Muster") this.dayProgress = 0
+      else if (s.phase.tag === "Live") this.dayProgress = daylightProgress(s.tick, s.phase.ends, this.room?.minutes ?? 0)
+      world.update(paused ? 0 : dt, t, {
+        walkers: s.players.filter(p => (p.f & FLAG_BIT.alive) && (p.f & FLAG_BIT.grounded)),
+        trace: this.physics.raycast,
+        weatherTime: s.tick * DT,
+        timeOfDay: this.room?.timeOfDay,
+        dayProgress: this.dayProgress,
         pickups: pickupsOf(s.pickups),
         // The markers of the objective in force only: the mode's in a room, the current step's in a training.
         flags: s.objective === "frico" ? { benandanti: flagPos("benandanti"), malandanti: flagPos("malandanti") } : null,
@@ -2132,13 +2473,14 @@ export class Game {
         turrets: s.turrets.map((tu, i): TurretVisual => {
           const mine = tu.gunner === this.me
           const gunner = tu.gunner && !mine ? this.interpolated(tu.gunner) : null
-          const pose = view.mitraie?.turret === i ? view.mitraie : null
+          const seat = (pov?.view ?? view).mitraie
+          const pose = seat?.turret === i ? seat : null
           return {
             yaw: pose ? pose.yaw : mine ? c.yaw : gunner?.yaw ?? 0,
             pitch: pose ? pose.pitch : mine ? c.pitch : gunner?.pitch ?? 0,
             heat: tu.heat,
             jammed: tu.jammed,
-            manned: tu.gunner !== null,
+            manned: pose !== null || tu.gunner !== null,
             mine: pose !== null,
             recoil: pose?.recoil ?? 0
           }
@@ -2149,9 +2491,19 @@ export class Game {
         gates: this.gates,
         camera
       })
+      // Resolve both local and remote effects against this frame's animation.
+      for (const shot of this.shotEffects) {
+        const rig = shot.s === this.me ? viewmodel : this.avatars.get(shot.s)?.avatar
+        const mount = shot.w === "mitraie" ? s.turrets.findIndex((tu) => tu.gunner === shot.s) : -1
+        drawShot(shot, rig, mount < 0 ? undefined : world.turretMuzzle(mount), fx)
+      }
+      this.shotEffects.length = 0
       // The casot's disco: audible only nearby, and muffled while the door is closed.
       audio.disco(this.room?.map === "maran" ? DISCO : null, (s.doors[0] ?? 1) <= 0)
-      fx.projectiles(s.proj)
+      const release = !pov && view.drawWeapon ? viewmodel.release : null
+      const index = release && you?.releasing?.[release.kind]
+      if (release && index != null) this.releases.set(index, release)
+      fx.projectiles(s.proj, this.releases)
       const outside = !!s.storm && !!you?.alive && !!b && outsideStorm(s.storm, b)
       this.hud.top(s, mode ?? "bataie", this.names, outside)
       this.hud.training(s.training, this.controls.device)
@@ -2162,8 +2514,19 @@ export class Game {
       this.hud.death(you, { phase: s.phase.tag, mode: mode ?? "bataie", played: this.played }, this.names, Math.floor(this.seed / 7))
       if (s.phase.tag === "Over" && Math.floor(t) !== Math.floor(t - dt)) this.renderEnd()
     }
-    fx.update(dt, camera)
-    audio.setListener([camera.position.x, camera.position.y, camera.position.z], c.yaw)
+    fx.update(paused ? 0 : dt, camera, world.light)
+    const listener = [camera.position.x, camera.position.y, camera.position.z] as const
+    audio.setListener(listener, pov ? camera.rotation.y : c.yaw)
+    if (paused || !s || document.hidden || this.inMuster) {
+      audio.environment(null, 0)
+      this.nextProbe = 0
+    } else {
+      if (t >= this.nextProbe) {
+        this.inRoom = roomProfile(listener, this.physics.raycast)
+        this.nextProbe = t + .14
+      }
+      audio.environment(this.physics.map, this.inRoom.enclosed, this.physics.raycast, this.inRoom.reflection)
+    }
 
     if (you) {
       this.hud.vitals(you, this.wanted === you.arsenal.current ? this.localMag : null, turret >= 0)
@@ -2180,7 +2543,7 @@ export class Game {
       const speed = b ? Math.hypot(b.vx, b.vz) : 0
       const spread = aiming ? def.spread.aimed : speed > 1.5 || !b?.grounded ? def.spread.moving : def.spread.still
       const px = (Math.tan(spread) / Math.tan(((camera.fov / 2) * Math.PI) / 180)) * (innerHeight / 2)
-      this.hud.crosshair(Math.min(60, px * 1.6), view.crosshair)
+      this.hud.crosshair(pov ? 1 : Math.min(60, px * 1.6), pov?.view.crosshair ?? view.crosshair)
     }
     const free = this.overlay === "none" && !this.chatting && s?.phase.tag === "Live" && !this.trainingEnded && !this.inMuster
     const device = this.controls.device
@@ -2195,10 +2558,34 @@ export class Game {
   }
 
   render() {
-    // The Muster's screen covers the world: nothing of it is drawn.
-    if (this.running && this.inMuster) return
-    const { renderer, look, scene, camera, viewmodel } = this.d
+    if (this.running && this.inMuster && this.film !== "tour") return
+    if (!this.stage) return
+    const { renderer, look, scene, camera, viewmodel } = this.stage
     renderer.info.reset()
-    look.render(scene, camera, viewmodel)
+    if (!this.film) return look.render(scene, camera, viewmodel)
+    // Keep live actors, tracers and projectiles out of the replay without
+    // interrupting simulation or exposing anyone's current position.
+    const hidden: THREE.Object3D[] = []
+    const muted = new Map<THREE.Light, number>()
+    for (const o of scene.children) {
+      if (!o.visible || o === this.world.root) continue
+      // Three keys shaders by light count. Keep the active FX lights in
+      // the render pass so entering a replay reuses the warmed programs.
+      if (o instanceof THREE.Light) {
+        muted.set(o, o.intensity)
+        o.intensity = 0
+      } else {
+        hidden.push(o)
+        o.visible = false
+      }
+    }
+    try {
+      if (this.film !== "tour") scene.add(this.playback.group)
+      look.render(scene, camera, this.film === "kill" ? viewmodel : undefined)
+    } finally {
+      this.playback.group.removeFromParent()
+      for (const o of hidden) o.visible = true
+      for (const [light, intensity] of muted) light.intensity = intensity
+    }
   }
 }

@@ -1,17 +1,19 @@
 /**
  * Preview of avatars, viewmodel and effects. On the left the world in third person,
  * on the right first person with the weapon cycling. Keys: 1-6 weapon, F fire,
- * R reload, G bomb, E explosion, P pause the automatic cycle. With ?w=gjalinis
+ * R reload, I inspect, G bomb, M mine, E explosion, P pause the automatic cycle. With ?w=gjalinis
  * it stays on one weapon.
  */
 import * as THREE from "three"
-import { createAvatar, setDetailedWeapon } from "../avatars.ts"
+import { createAvatar } from "../avatars.ts"
 import type { AvatarPose } from "../contracts.ts"
 import { firstPerson } from "../firstperson.ts"
 import { createFx } from "../fx.ts"
 import { createLook, lookFromUrl } from "../looks.ts"
+import { prepareFabric } from "../models/people.ts"
 import { loadDetailed } from "../models/detailed.ts"
 import { createViewmodel } from "../viewmodel.ts"
+import { MOVE } from "../../shared/movement.ts"
 import type { PickupKind } from "../../shared/map.ts"
 import { WEAPONS, WEAPON_IDS, type WeaponId } from "../../shared/weapons.ts"
 
@@ -52,15 +54,8 @@ scene.add(fpCam)
 
 const fx = createFx(scene)
 const vm = createViewmodel(fpCam)
-if (style.id === "ver")
-  loadDetailed((id, model) => {
-    const far = model.getObjectByName("far")
-    if (far) {
-      far.removeFromParent()
-      setDetailedWeapon(id, far)
-    }
-    vm.remodel(id, model)
-  })
+void prepareFabric().catch(console.warn)
+void loadDetailed(style.id === "ver", (id, model) => vm.remodel(id, model)).catch(console.warn)
 
 // ?aw=doplete: every actor holds that weapon; ?cam=x,y,z,lx,ly,lz: a fixed camera on them, without the first-person weapon
 const params = new URLSearchParams(location.search)
@@ -115,8 +110,9 @@ function poseOf(a: Actor, t: number): AvatarPose {
     case "crouch":
       return { ...base, y: 0, crouch: true, ...circle(0.6, 2.2 / 0.6) }
     case "jump": {
-      const ph = (t * 1.2) % 1
-      return { ...base, x: a.ox, z: a.oz, y: Math.max(0, Math.sin(ph * Math.PI) * 1.1), vx: 0, vz: -2, yaw: 0, grounded: ph > 0.95 }
+      const time = t % 1.25
+      const y = Math.max(0, time * (MOVE.jump - MOVE.gravity * time / 2))
+      return { ...base, x: a.ox, z: a.oz, y, vx: 0, vy: y ? MOVE.jump - MOVE.gravity * time : 0, vz: -2, yaw: 0, grounded: y === 0 }
     }
     case "death":
       return { ...base, x: a.ox, z: a.oz, y: 0, vx: 0, vz: 0, yaw: t * 0.3, alive: t % 5 < 1.5 }
@@ -164,11 +160,12 @@ function shoot() {
   }
   ammo.lastShot = t
   vm.fire()
-  if (WEAPONS[id].mode === "melee") return
+  const mode = WEAPONS[id].mode
+  if (mode === "melee" || mode === "held") return
   vm.muzzleWorld(muzzle)
   const m: [number, number, number] = [muzzle.x, muzzle.y, muzzle.z]
-  fx.muzzle(m)
-  if (WEAPONS[id].mode === "projectile") return
+  if (mode !== "beam") fx.muzzle(m)
+  if (mode === "projectile") return
   for (let i = 0; i < WEAPONS[id].pellets; i++) {
     target.set((Math.random() - 0.5) * 3, 1 + Math.random() * 2.2, -8.7)
     const end: [number, number, number] = [target.x, target.y, target.z]
@@ -186,7 +183,9 @@ document.addEventListener("keydown", e => {
   }
   if (e.key === "f") shoot()
   if (e.key === "r") reload()
-  if (e.key === "g") vm.throwBomb()
+  if (!e.repeat && e.key === "i") vm.inspect()
+  if (!e.repeat && e.key === "g") vm.deploy("sgnape")
+  if (!e.repeat && e.key === "m") vm.deploy("mine")
   if (e.key === "e") fx.explosion([0, 0.3, -3], Math.random() < 0.5 ? "frico" : "sgnape", 0)
   if (e.key === "p") auto = !auto
 })
@@ -240,7 +239,7 @@ function frame() {
       }
     }
     if (wTimer > 2.3 && wTimer - dt <= 2.3) reload()
-    if (wTimer > 2.3 + w.reloadTicks / 60 + 0.2 && wTimer - dt <= 2.3 + w.reloadTicks / 60 + 0.2) vm.throwBomb()
+    if (wTimer > 2.3 + w.reloadTicks / 60 + 0.2 && wTimer - dt <= 2.3 + w.reloadTicks / 60 + 0.2) vm.deploy("sgnape")
     if (wTimer > 3.4 + w.reloadTicks / 60) {
       wTimer = 0
       wIndex = (wIndex + 1) % WEAPON_IDS.length
@@ -284,6 +283,8 @@ function frame() {
     sgnape: Math.sin(t * 0.13) > 0.8,
     henAtMouth: view.henAtMouth,
     reloadHens: view.reloadHens,
+    mag: ammo.mag,
+    reloadRounds: Math.min(w.magazine - ammo.mag, ammo.reserve),
     reload: ammo.reload && progress
   })
 
@@ -350,7 +351,7 @@ function frame() {
   renderer.render(vm.scene, vm.camera)
   renderer.setScissorTest(false)
 
-  info.textContent = `fps ${fps.toFixed(0)}  weapon: ${WEAPON_IDS[wIndex]}   [1-6 weapon, F fire, R reload, G bomb, E explosion, P ${auto ? "pause" : "resume"} cycle]\ndraw calls: ${renderer.info.render.calls}`
+  info.textContent = `fps ${fps.toFixed(0)}  weapon: ${WEAPON_IDS[wIndex]}   [1-6 weapon, F fire, R reload, I inspect, G bomb, M mine, E explosion, P ${auto ? "pause" : "resume"} cycle]\ndraw calls: ${renderer.info.render.calls}`
   requestAnimationFrame(frame)
 }
 renderer.info.autoReset = false

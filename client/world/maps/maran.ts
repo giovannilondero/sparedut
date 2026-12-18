@@ -15,8 +15,6 @@ import {
   BOARDWALK_Y,
   BOARDWALKS,
   BRICOLE,
-  CASON_TOP,
-  CASONS,
   CASOT,
   DISCO,
   FORESTERIE,
@@ -24,7 +22,6 @@ import {
   LANDS,
   LANTERNS,
   OPENINGS,
-  PATHS,
   PIGNATE,
   PONT,
   RAIL_H,
@@ -38,7 +35,9 @@ import {
   type Land
 } from "../../../shared/maps/maran.ts"
 import { fbm, makeHeightfield, smooth } from "../backdrop.ts"
-import { boxAt, quad, type V } from "../geo.ts"
+import { sprays, tussock } from "../foliage.ts"
+import { cason, guesthouse, hide } from "../lagoon.ts"
+import { boxAt, Inst, quad, rng, type V } from "../geo.ts"
 import type { Scenery, SceneryKit } from "../scenery.ts"
 
 const BPM = 124
@@ -63,13 +62,14 @@ function sign(lines: readonly string[], w: number, h: number, bg: string, ink: s
     g.fillText(line, c.width / 2, (c.height * (i + 0.75)) / (lines.length + 0.5), c.width - 40)
   })
   const tex = new THREE.CanvasTexture(c)
+  tex.userData.mapLocal = true
   tex.colorSpace = THREE.SRGBColorSpace
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshLambertMaterial({ map: tex }))
 }
 
 /** The flamingo: pink body, S-shaped neck, bent beak with a black tip, long legs. */
 function flamingo() {
-  const pink = new THREE.MeshLambertMaterial({ color: "#f28aa2" })
+  const pink = new THREE.MeshStandardMaterial({ color: "#ff92a4", roughness: .81, emissive: "#290a10" })
   const deep = new THREE.MeshLambertMaterial({ color: "#d9506e" })
   const black = new THREE.MeshLambertMaterial({ color: "#1a1416" })
   const leg = new THREE.MeshLambertMaterial({ color: "#e06a84" })
@@ -85,7 +85,9 @@ function flamingo() {
   const wings = [-1, 1].map((sx) => {
     const p = new THREE.Group()
     p.position.set(sx * 0.12, 0.05, 0)
-    const w = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 6).scale(0.04, 0.1, 0.24).translate(sx * 0.03, 0, -0.03), deep)
+    const feathers = Array.from({length: 7}, (_,i) =>
+      new THREE.SphereGeometry(1,9,6).scale(.027,.067,.117).rotateX(-.4).translate(sx*(.038+Math.sin(i*.47)*.027),.018-i*.009,.091-i*.046))
+    const w = new THREE.Mesh(mergeGeometries(feathers), deep)
     const tip = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 5).scale(0.03, 0.06, 0.1).translate(sx * 0.03, -0.02, -0.24), black)
     p.add(w, tip)
     body.add(p)
@@ -199,7 +201,7 @@ function sleeper() {
   const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 0.12, 12), new THREE.MeshLambertMaterial({ color: "#3a4a2a" }))
   crown.position.y = 0.06
   hat.add(crown)
-  const feather = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.22, 0.03), new THREE.MeshLambertMaterial({ color: "#2a2a2a" }))
+  const feather = new THREE.Mesh(new THREE.SphereGeometry(1,8,6).scale(.009,.132,.029), new THREE.MeshLambertMaterial({ color: "#dc8f31" }))
   feather.position.set(0.08, 0.14, 0)
   feather.rotation.z = -0.4
   hat.add(feather)
@@ -217,6 +219,7 @@ function sleeper() {
     x.textBaseline = "middle"
     x.fillText("z", 32, 34)
     const t = new THREE.CanvasTexture(c)
+    t.userData.mapLocal = true
     return new THREE.SpriteMaterial({ map: t, transparent: true, depthWrite: false })
   })()
   const zs = Array.from({ length: 3 }, () => {
@@ -252,37 +255,6 @@ function bricola(kit: SceneryKit, x: number, z: number, lean: number) {
   B.add("ferro", new THREE.TorusGeometry(0.16, 0.03, 4, 10).rotateX(Math.PI / 2).translate(top[0], top[1] - 0.4, top[2]), C("#3a3430"))
 }
 
-/** A fishermen's cason: reed walls and a thatched roof down almost to the ground, the black door. */
-function cason(kit: SceneryKit, c: (typeof CASONS)[number]) {
-  const { B, C } = kit
-  const alongX = c.maxX - c.minX >= c.maxZ - c.minZ
-  const y0 = LAND
-  const wallTop = y0 + 1.1
-  const ridge = y0 + CASON_TOP + 0.7
-  // low reed walls
-  B.add("fen", boxAt([c.minX + 0.2, y0, c.minZ + 0.2], [c.maxX - 0.2, wallTop, c.maxZ - 0.2]), C("#b8a070"))
-  // gable roof down to 30 cm from the ground, ridge along the long side
-  const shape = new THREE.Shape()
-  const half = alongX ? (c.maxZ - c.minZ) / 2 + 0.4 : (c.maxX - c.minX) / 2 + 0.4
-  shape.moveTo(-half, 0)
-  shape.lineTo(half, 0)
-  shape.lineTo(0, ridge - y0 - 0.3)
-  shape.closePath()
-  const len = (alongX ? c.maxX - c.minX : c.maxZ - c.minZ) + 0.6
-  const roof = new THREE.ExtrudeGeometry(shape, { depth: len, bevelEnabled: false })
-  roof.translate(0, 0, -len / 2)
-  if (alongX) roof.rotateY(Math.PI / 2)
-  roof.translate((c.minX + c.maxX) / 2, y0 + 0.3, (c.minZ + c.maxZ) / 2)
-  B.add("fen", roof, C("#a08a5a"))
-  // the door on the short end
-  const cx = (c.minX + c.maxX) / 2
-  const cz = (c.minZ + c.maxZ) / 2
-  const d = alongX ? boxAt([c.maxX + 0.25, y0, cz - 0.45], [c.maxX + 0.3, y0 + 1.9, cz + 0.45]) : boxAt([cx - 0.45, y0, c.maxZ + 0.25], [cx + 0.45, y0 + 1.9, c.maxZ + 0.3])
-  B.add("legno", d, C("#2a2018"))
-  // the chimney: a wooden pole with a cap
-  B.add("legno", kit.cylBetween([cx, ridge - 0.6, cz], [cx, ridge + 0.5, cz], 0.12), C("#5a4a3a"))
-}
-
 export const scenery: Scenery = {
   build(kit) {
     const { B, C, root, R, cylBetween, sphere, map } = kit
@@ -312,8 +284,7 @@ export const scenery: Scenery = {
       (Math.abs(a[0] - b[0]) < 1e-6 && (Math.abs(Math.abs(a[0]) - maxX) < 1e-6)) || (Math.abs(a[1] - b[1]) < 1e-6 && Math.abs(Math.abs(a[1]) - maxZ) < 1e-6)
     /** The dry land as the physics has it: a smooth top and the mud bank sloping into the water. */
     for (const l of LANDS) {
-      const shape = new THREE.Shape(l.poly.map(([x, z]) => new THREE.Vector2(x, -z)))
-      B.add(l.mat === "terra" ? "terra" : "erba", new THREE.ShapeGeometry(shape).rotateX(-Math.PI / 2).translate(0, LAND, 0), C(l.tint))
+      // The dry surface follows the same shore vertices in ground.ts.
       const out = outward(l)
       for (let i = 0; i < l.poly.length; i++) {
         const a = l.poly[i]
@@ -324,45 +295,20 @@ export const scenery: Scenery = {
         B.add("terra", kit.orient(quad([a[0], LAND, a[1]], [b[0], LAND, b[1]], [b[0] + nx * w, SEA, b[1] + nz * w], [a[0] + nx * w, SEA, a[1] + nz * w]), [nx, 1, nz]), C("#8a7a5a"))
       }
     }
-    // the packed-earth paths, slightly above the top surface
-    for (const path of PATHS) {
-      for (let i = 0; i + 1 < path.length; i++) {
-        const [ax, az] = path[i]
-        const [bx, bz] = path[i + 1]
-        const len = Math.hypot(bx - ax, bz - az)
-        const px = (-(bz - az) / len) * 0.9
-        const pz = ((bx - ax) / len) * 0.9
-        B.add("terra", kit.orient(quad([ax - px, LAND + 0.04, az - pz], [ax + px, LAND + 0.04, az + pz], [bx + px, LAND + 0.04, bz + pz], [bx - px, LAND + 0.04, bz - pz]), [0, 1, 0]), C("#c8b890"))
-        B.add("terra", new THREE.CircleGeometry(0.9, 10).rotateX(-Math.PI / 2).translate(bx, LAND + 0.04, bz), C("#c8b890"))
-      }
-    }
-
     // --- reeds along the land's edge, where the boardwalks don't land --------------------------
     const reedCol = [C("#d8dca0"), C("#e8d890"), C("#c0cc88")]
     const landing = (x: number, z: number) =>
       BOARDWALKS.some((w) => x > w.minX - 1.5 && x < w.maxX + 1.5 && z > w.minZ - 1.5 && z < w.maxZ + 1.5) ||
       (x > PONT.x0 - 2 && x < PONT.x1 + 2 && z > PONT.z0 - 2 && z < PONT.z1 + 2)
-    let reedN = 0
-    // The reeds stand where you climb out of the water and have no collision: a few spans from the
-    // camera a stalk would cover half the screen for a moment (the "black flashes"). They go in a
-    // separate mesh that disappears near the eye.
-    const reedParts: THREE.BufferGeometry[] = []
-    const reedAdd = (g: THREE.BufferGeometry, col: THREE.Color) => {
-      const ng = g.index ? g.toNonIndexed() : g.clone()
-      g.dispose()
-      for (const name of Object.keys(ng.attributes)) if (name !== "position" && name !== "normal") ng.deleteAttribute(name)
-      const n = ng.getAttribute("position").count
-      const c = new Float32Array(n * 3)
-      for (let i = 0; i < n; i++) c.set([col.r, col.g, col.b], i * 3)
-      ng.setAttribute("color", new THREE.BufferAttribute(c, 3))
-      reedParts.push(ng)
-    }
+    const thickets = new Inst()
+    const reedMatrix = new THREE.Matrix4()
     const reed = (x: number, z: number) => {
       if (landing(x, z) || x < minX + 1 || x > maxX - 1 || z < minZ + 1 || z > maxZ - 1) return
-      const h = 1.4 + R() * 1.3
-      const lx = (R() - 0.5) * 0.3
-      reedAdd(cylBetween([x, WATER - 0.3, z], [x + lx, WATER + h, z + (R() - 0.5) * 0.3], 0.025, 0.008, 3), reedCol[reedN % 3])
-      if (reedN++ % 3 === 0) reedAdd(sphere([x + lx, WATER + h - 0.1, z], 0.05, 3, 5), C("#5a4030"))
+      const patch = fbm(x / 6, z / 5)
+      const w = 0.6 + R() * 0.8
+      const h = 0.7 + R() * 0.6 + patch * 1.47
+      reedMatrix.makeRotationY(R() * 6.28).scale(new THREE.Vector3(w, h, w)).setPosition(x, SEA, z)
+      if (patch > 0.31) thickets.push(reedMatrix, reedCol[Math.floor(R() * 3)])
     }
     for (const l of LANDS) {
       const out = outward(l)
@@ -379,18 +325,18 @@ export const scenery: Scenery = {
       }
     }
 
-    {
-      const mat = new THREE.MeshLambertMaterial({ vertexColors: true })
-      mat.onBeforeCompile = (sh) => {
-        sh.fragmentShader = sh.fragmentShader.replace("#include <clipping_planes_fragment>", "#include <clipping_planes_fragment>\n\tif (length(vViewPosition) < 0.9) discard;")
-      }
-      const reeds = new THREE.Mesh(mergeGeometries(reedParts, false), mat)
-      for (const g of reedParts) g.dispose()
-      reeds.castShadow = true
-      reeds.receiveShadow = true
-      reeds.matrixAutoUpdate = false
-      root.add(reeds)
+    // Wind moves the plume but leaves its foot in the bed. Fade out at the
+    // eye on the climb out of the channel so the stalks never fill the view.
+    const rush = new THREE.MeshLambertMaterial({ map: tussock(true), alphaTest: 0.35, side: THREE.DoubleSide })
+    rush.userData.wind = "reed"
+    rush.onBeforeCompile = (sh) => {
+      sh.fragmentShader = sh.fragmentShader.replace("#include <map_fragment>", `
+        #include <map_fragment>
+        diffuseColor.a *= smoothstep(.72,1.22,length(vViewPosition));
+      `)
     }
+    const stems = mergeGeometries([0, 1, 2].map(i => new THREE.PlaneGeometry(1, 1, 1, 4).translate(0, .5, 0).rotateY(i * Math.PI / 3)))
+    root.add(thickets.build(stems, rush, true))
 
     // --- bricole and boats ----------------------------------------------------------------
     for (const [x, z] of BRICOLE) bricola(kit, x, z, R() * 3)
@@ -467,24 +413,44 @@ export const scenery: Scenery = {
     }
 
     // --- trees: the same as the physics (the trunk collides), the foliage up high --------------
+    const leaves = new Inst()
+    const sprig = rng(319)
+    const m = new THREE.Matrix4()
     for (const t of TREES) {
       const s = t.s
       const h = 3 * s
       const bend = (R() - 0.5) * 0.4
       B.add("legno", cylBetween([t.x, LAND - 0.1, t.z], [t.x + bend, LAND + h, t.z + bend * 0.5], 0.2 * s, 0.12 * s, 7), C("#6a5444").offsetHSL(0, 0, (R() - 0.5) * 0.06))
-      const green = C("#5a7a48").offsetHSL((R() - 0.5) * 0.03, 0, (R() - 0.5) * 0.08)
+      const green = C("#91bc73").offsetHSL((R() - 0.5) * 0.03, 0, (R() - 0.5) * 0.08)
       for (let k = 0; k < 6; k++) {
         const a = (k / 6) * Math.PI * 2 + R()
         const r = (0.5 + R() * 0.7) * s
-        B.add("erba", sphere([t.x + bend + Math.cos(a) * r, LAND + h + (0.2 + R() * 1.1) * s, t.z + Math.sin(a) * r], (1 + R() * 0.5) * s, 0.75, 7), green)
+        const x = t.x + bend + Math.cos(a) * r, y = LAND + h + (0.2 + R() * 1.1) * s, z = t.z + Math.sin(a) * r
+        B.add("legno", cylBetween([t.x + bend, LAND + h * 0.65, t.z], [x, y, z], 0.093 * s, 0.042 * s, 6), C("#885740"))
+        const spread = (0.89 + R() * 0.5) * s
+        // Layer sprays around diverging branch tips. Keep the lower trunk
+        // clear on trails and cast the same cutout into the moonlight.
+        for (let j = 0; j < 12; j++) {
+          const u = j * 2.39996 + a,
+            radius = spread * sprig()
+          const tx = x + Math.cos(u) * radius,
+            ty = y + s * (sprig() - 0.17),
+            tz = z + Math.sin(u) * radius
+          if (j % 3 === 0) B.add("legno", cylBetween([x, y, z], [tx, ty, tz], 0.052 * s, 0.016 * s, 5), C("#9c8068"))
+          const size = (1.07 + sprig() * 0.81) * s
+          m.makeRotationFromEuler(new THREE.Euler((sprig() - 0.5) * Math.PI, u, sprig() * 3))
+          m.scale(new THREE.Vector3(size, size, 1)).setPosition(tx, ty, tz)
+          leaves.push(m, green.clone().lerp(C("#ffffcc"), 0.32 + sprig() * 0.58))
+        }
       }
-      B.add("erba", sphere([t.x + bend, LAND + h + 1.4 * s, t.z], 1.1 * s, 0.8, 7), green)
     }
+    root.add(leaves.build(new THREE.PlaneGeometry(1, 1), new THREE.MeshLambertMaterial({ map: sprays(), alphaTest: 0.37, side: THREE.DoubleSide }), true))
 
     // --- casons ------------------------------------------------------------------------------
-    for (const c of CASONS) cason(kit, c)
+    for (const b of kit.map.buildings) if (b.cabin) cason(kit, b)
 
     // --- foresterie ----------------------------------------------------------------------------
+    guesthouse(kit)
     const F = FORESTERIE
     // frames around doors and windows, on both faces of the wall
     for (const o of OPENINGS) {
@@ -533,7 +499,7 @@ export const scenery: Scenery = {
     B.add("marmo", boxAt([2.4, 0, F.minZ + F.t], [F.maxX - F.t, 0.04, F.maxZ - F.t]), C("#d8dcd8"))
     // sign on the façade
     const plaque = sign(["Foresterie", "Riserve naturâl des Focis dal Stele"], 5, 1.1, "#f4ecd8", "#3a4a2a")
-    plaque.position.set(-1, 3.0, F.maxZ + 0.06)
+    plaque.position.set(-0.64, 3.21, F.maxZ + 0.275)
     root.add(plaque)
     // the Friûl flag on the roof
     B.add("ferro", cylBetween([-18, F.roof, -80], [-18, F.roof + 6, -80], 0.05), C("#c8c8c8"))
@@ -611,9 +577,9 @@ export const scenery: Scenery = {
     // --- the casot (observation hut) -------------------------------------------------------
     const K = CASOT
     // the roof: thatch over the planks, and the sign over the door
-    B.add("fen", boxAt([K.minX - 0.5, K.top + 0.3, K.minZ - 0.5], [K.maxX + 0.5, K.top + 0.55, K.maxZ + 0.5]), C("#a89060"))
+    hide(kit)
     const casotSign = sign(["Casot di osservazion", "No sta disturbâ i fenicotars"], 2.6, 0.8, "#e8dcc0", "#3a2a1a")
-    casotSign.position.set(K.minX - 0.02, 2.7, 27)
+    casotSign.position.set(K.minX - 0.14, 2.7, 27)
     casotSign.rotation.y = -Math.PI / 2
     root.add(casotSign)
     // plank floor and the scjalin
@@ -815,7 +781,7 @@ export const scenery: Scenery = {
     }
   },
 
-  backdrop({ map }) {
+  backdrop({ map, MATS }) {
     const { minX, maxX, minZ, maxZ } = map.bounds
     // The lagoon all around (under the water), to the north the plain and the Alps in the background.
     const height = (x: number, z: number) => {
@@ -826,13 +792,15 @@ export const scenery: Scenery = {
       const lagoon = -1.2 + Math.max(-0.4, barene) * smooth(20, 80, out)
       const plain = smooth(-160, -260, z) * (1.4 + fbm(x / 200, z / 200) * 2)
       const alps = smooth(-700, -1250, z) * (380 + 520 * fbm(x / 300 + 4, z / 300))
-      return Math.max(lagoon, plain - 0.2) + alps
+      return Math.max(lagoon, plain - 1.1) + alps * 0.38
     }
-    const terrain = makeHeightfield(height, map.bounds, 707)
+    const terrain = makeHeightfield(height, map.bounds, map.id)
     // the outer sea has a hole for the map: the water is already there (two 2 cm apart z-fought)
     const ring = new THREE.Shape([new THREE.Vector2(-1300, -1300), new THREE.Vector2(1300, -1300), new THREE.Vector2(1300, 1300), new THREE.Vector2(-1300, 1300)])
     ring.holes.push(new THREE.Path([new THREE.Vector2(minX, -minZ), new THREE.Vector2(minX, -maxZ), new THREE.Vector2(maxX, -maxZ), new THREE.Vector2(maxX, -minZ)]))
-    const sea = new THREE.Mesh(new THREE.ShapeGeometry(ring).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: "#4a8088", roughness: 0.22, metalness: 0.25, transparent: true, opacity: 0.9 }))
+    const sea = new THREE.Mesh(new THREE.ShapeGeometry(ring).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: "#286778", roughness: 0.34, metalness: 0.37, transparent: true, opacity: 0.9 }))
+    sea.material.onBeforeCompile = MATS.acqua.onBeforeCompile
+    sea.material.customProgramCacheKey = MATS.acqua.customProgramCacheKey
     sea.position.y = WATER
     sea.receiveShadow = true
     // Maran to the north-west: the houses and the thousand-year-old tower

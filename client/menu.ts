@@ -1,9 +1,11 @@
+import { TIMES } from "../shared/day.ts"
 /**
  * The main menu: name, language, rooms, armoury, settings, glossary. It draws the menu model
  * and forwards the player's events to it; what a choice means is the model's to decide.
  */
 import type { TrainingStart } from "../shared/training/start.ts"
 import type { MapId } from "../shared/map.ts"
+import { MAP_IDS } from "../shared/maps/index.ts"
 import type { Access, RoomSummary } from "../shared/protocol.ts"
 import { PRIMARIES, WEAPON_IDS, WEAPONS, type PrimaryId, type WeaponId } from "../shared/weapons.ts"
 import { GAME_BUILD, versionLabel } from "../shared/version.ts"
@@ -22,7 +24,8 @@ import { alwaysChosen } from "./choice.ts"
 import type { GameAudio } from "./contracts.ts"
 import { esc } from "./hud.ts"
 import { onLangChange, setLang, t, type Lang } from "./i18n.ts"
-import { chooseLook, LOOK_IDS, LOOKS, type LookId } from "./looks.ts"
+import { benchmark, controls, graphics, graphicsKeys, pendingGraphics, validGraphics, type GraphicsOptions } from "./graphics.ts"
+import { chooseLook, LOOK_IDS, LOOKS, type LookId } from "./look-choice.ts"
 import { classFigures, focusOnScreen, MenuModel, SCREENS, type CreateOptions, type MenuButton, type Outcome, type PasswordRefusal, type PromptProblem, type Refusal, type Screen } from "./menu-model.ts"
 import { oneTapRoom, type Settings } from "./settings.ts"
 import { singleOf, singleValue } from "./match-menus.ts"
@@ -35,7 +38,7 @@ export interface MenuHandlers {
   readonly join: (code: string, password?: string) => void
   /** The training: always Offline, nothing to choose; `start` from the saved progress. */
   readonly training: (start: TrainingStart) => void
-  /** The map chosen in the menu: it becomes the background. */
+  /** Prepare the selected map while the player edits the other options. */
   readonly mapChanged: (id: MapId) => void
   readonly settingsChanged: () => void
   /** Opens the browser's install prompt, kept from `beforeinstallprompt`. */
@@ -61,7 +64,10 @@ const FIRST_CONTROL: { readonly [S in Exclude<Screen, "home" | "password">]: () 
  * role. `choose` hears the player's choice; the group never lets the choice go back to none.
  */
 function cardGroup<V extends string>(group: RadioGroup, values: readonly V[], choose: (value: V) => void) {
-  group.innerHTML = values.map((v) => `<ui-radio class="card" value="${v}"><b></b><small></small></ui-radio>`).join("")
+  group.innerHTML = values.map((v) => {
+    const art = group.id === "c-map" ? `<img class="map-art" alt="" loading="lazy" src="/catalog/${v}.webp">` : ""
+    return `<ui-radio class="card" value="${v}">${art}<b></b><small></small></ui-radio>`
+  }).join("")
   // The group offers only these values: whatever it reports is one of them.
   group.addEventListener("valuechange", alwaysChosen((v) => choose(v as V)))
 }
@@ -106,12 +112,17 @@ function roomRow(r: RoomSummary, selectable: boolean, asButton: boolean): string
 }
 
 export class Menu {
+  previewTeam: "benandanti" | "malandanti" = "benandanti"
   private readonly model: MenuModel
+  private activeGraphics?: GraphicsOptions
   private tipIndex = Math.floor(Math.random() * 100)
 
   /** `look`: the look this page was drawn with, shown chosen in the header. */
-  constructor(private readonly settings: Settings, private readonly audio: GameAudio, private readonly handlers: MenuHandlers, private readonly look: LookId) {
-    this.model = new MenuModel(settings, handlers.settingsChanged)
+  constructor(private readonly settings: Settings, private readonly audio: GameAudio, private readonly handlers: MenuHandlers, private look: LookId) {
+    this.model = new MenuModel(settings, () => {
+      handlers.settingsChanged()
+      this.renderPendingGraphics()
+    })
     for (const el of document.querySelectorAll<HTMLElement>("[data-go]")) {
       el.addEventListener("click", () => {
         audio.unlock()
@@ -133,7 +144,7 @@ export class Menu {
     // Esc: from submenus, go back to the main screen. Captured before UI SDK's own listener, which
     // closes the password prompt: while it is open, Esc is the prompt's.
     window.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || $("menu").classList.contains("hidden") || this.model.screen === "password") return
+      if (e.key !== "Escape" || document.querySelector("#combat[open]") || $("menu").classList.contains("hidden") || this.model.screen === "password") return
       // An open list of creation's options closes on its own Esc, and the screen stays.
       if ([...document.querySelectorAll<Select>("#menu-create ui-select")].some((select) => select.open)) return
       if (this.model.back()) {
@@ -150,6 +161,15 @@ export class Menu {
     })
     this.bindCreate()
     this.bindSettings()
+    for (const team of ["benandanti", "malandanti"] as const) {
+      $("preview-" + team).onclick = () => {
+        this.previewTeam = team
+        audio.play("ui_click")
+        this.previewLabels()
+      }
+    }
+    $("preview-prev").onclick = () => this.previewWeapon(-1)
+    $("preview-next").onclick = () => this.previewWeapon(1)
     this.bindHome()
     this.bindTraining()
     this.bindApp()
@@ -158,13 +178,41 @@ export class Menu {
     setInterval(() => this.showTip(), 9000)
   }
 
+  private previewWeapon(direction: number) {
+    const i = PRIMARIES.indexOf(this.settings.primary)
+    this.choosePrimary(PRIMARIES[(i + direction + PRIMARIES.length) % PRIMARIES.length])
+    this.previewLabels()
+  }
+
+  private previewLabels() {
+    const s = t()
+    for (const team of ["benandanti", "malandanti"] as const) {
+      const button = $("preview-" + team)
+      button.textContent = s.teams[team].name
+      button.setAttribute("aria-pressed", String(this.previewTeam === team))
+    }
+    const i = PRIMARIES.indexOf(this.settings.primary)
+    for (const [name, step] of [["prev", -1], ["next", 1]] as const) {
+      const weapon = PRIMARIES[(i + step + PRIMARIES.length) % PRIMARIES.length]
+      $("preview-" + name).setAttribute("aria-label", s.weapons[weapon].name)
+    }
+    $("preview-primary").textContent = s.weapons[this.settings.primary].name
+  }
+
   /** Everything the menu writes from JS, in the active language. */
   private renderTexts() {
+    this.previewLabels()
+    const testMap = $<HTMLSelectElement>("s-combat-map")
+    const selected = testMap.value || this.settings.lastMap
+    testMap.replaceChildren(...MAP_IDS.map(id => new Option(t().maps[id].name, id)))
+    testMap.value = selected
+    testMap.setAttribute("aria-label", t().static.mapLabel)
     for (const el of document.querySelectorAll<HTMLButtonElement>("[data-lang]")) {
       el.classList.toggle("selected", el.dataset.lang === this.settings.lang)
       el.setAttribute("aria-pressed", String(el.dataset.lang === this.settings.lang))
     }
     $("look-label").textContent = t().menu.look
+    this.renderPendingGraphics()
     this.renderCreate()
     this.renderOneTap()
     this.renderTraining()
@@ -184,6 +232,30 @@ export class Menu {
       tip.textContent = tips[++this.tipIndex % tips.length]
       tip.style.opacity = "1"
     }, 400)
+  }
+
+  /** The form moves between the main and pause menus. Its baseline
+   * changes only when the page actually creates a new renderer. */
+  graphicsStarted(active: GraphicsOptions) {
+    this.activeGraphics = active
+    this.renderPendingGraphics()
+  }
+
+  private renderPendingGraphics() {
+    const active = this.activeGraphics
+    const requested = graphics(this.settings.quality, this.settings.graphics)
+    const changes = pendingGraphics(active, requested, this.look)
+    const notice = $("graphics-pending")
+    notice.hidden = !changes.length
+    if (!active || notice.hidden) return
+    const words = t().static
+    const yesNo = (v: boolean) => v ? words.enable : words.disable
+    const text = changes.map(key => key === "textures"
+      ? words.textures + " " + active.textures + " → " + requested.textures + " px"
+      : words.antialias + " " + yesNo(active.antialias) + " → " + yesNo(requested.antialias)
+    ).join("  ·  ")
+    const summary = $("graphics-changes")
+    if (summary.textContent !== text) summary.textContent = text
   }
 
   /** Syncs the switches with settings changed from outside (F3). */
@@ -265,6 +337,7 @@ export class Menu {
     const shown = SCREEN_ELEMENT[screen]
     for (const s of SCREENS) $(SCREEN_ELEMENT[s]).classList.toggle("hidden", SCREEN_ELEMENT[s] !== shown)
     if (screen === "home") {
+      this.previewLabels()
       this.renderOneTap()
       this.renderTraining()
     }
@@ -370,7 +443,8 @@ export class Menu {
 
   /** Listeners only once: the room list is redrawn on every refresh and language change. */
   private bindHome() {
-    $("home-version").textContent = versionLabel(GAME_BUILD)
+    const build = $("build-id")
+    build.textContent = GAME_BUILD ? versionLabel(GAME_BUILD) : "dev · " + build.textContent
     const code = $<HTMLInputElement>("j-code")
     code.addEventListener("input", () => {
       this.model.typeCode(code.value)
@@ -445,12 +519,13 @@ export class Menu {
     if (!force && drawn === this.drawnRooms) return
     this.drawnRooms = drawn
     const box = $("room-list")
+    $("room-count").textContent = String(list.length)
     // Focus inside the list stays inside it: on the same room if it can still be chosen, else on the first that can.
     const had = box.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null
     const s = t()
     box.innerHTML = list.length
       ? `<ul class="rooms">${list.map(({ room, selectable }) => roomRow(room, selectable, true)).join("")}</ul>`
-      : `<div class="rooms-empty"><p>${s.menu.roomsEmpty}</p><button class="primary">${s.static.create}</button></div>`
+      : `<button class="rooms-empty">${s.menu.roomsEmpty}</button>`
     if (!had) return
     const same = had.dataset.code ? box.querySelector<HTMLButtonElement>(`button[data-code="${had.dataset.code}"]:not(:disabled)`) : null
     ;(same ?? box.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus()
@@ -471,6 +546,7 @@ export class Menu {
     })
     cardGroup($("c-map"), options.maps, (v) => {
       this.model.chooseMap(v)
+      $<HTMLSelectElement>("s-combat-map").value = v
       this.handlers.mapChanged(v)
       chosen()
     })
@@ -492,6 +568,10 @@ export class Menu {
         choose(Number(value))
         this.renderChoices()
       }))
+    $<Select>("c-time").addEventListener("valuechange", alwaysChosen(value => {
+      this.model.chooseTime(TIMES.find(time => time === value))
+      this.renderChoices()
+    }))
     number("c-minutes", (n) => this.model.chooseMinutes(n))
     number("c-bots", (n) => this.model.chooseBots(n))
     $<Select>("c-single").addEventListener("valuechange", alwaysChosen((value) => {
@@ -537,6 +617,10 @@ export class Menu {
     cardTexts($("c-access"), options.accesses, (v) => [accessLabel(v), ""])
     selectItems($("c-minutes"), options.minutes, s.menu.minutes, choices.minutes)
     selectItems($("c-bots"), options.bots, (n) => (n === 0 ? s.menu.botsNone : String(n)), choices.bots)
+    const time = $<Select>("c-time")
+    time.querySelector("ui-select-content")!.innerHTML = (["authored", ...TIMES] as const)
+      .map(value => '<ui-select-item value="' + value + '">' + s.static[value] + '</ui-select-item>').join("")
+    time.value = this.settings.lastTime ?? "authored"
     const single = $<Select>("c-single")
     single.querySelector("ui-select-content")!.innerHTML = options.singles
       .map((p) => `<ui-select-item value="${singleValue(p)}">${p ? s.weapons[p].name : s.menu.singleOff}</ui-select-item>`)
@@ -552,6 +636,7 @@ export class Menu {
     $("c-rules").textContent = s.modes[choices.mode].rules
     $("c-summary").textContent = [
       s.menu.minutes(choices.minutes),
+      ...(this.settings.lastTime ? [s.static[this.settings.lastTime]] : []),
       s.menu.bots(choices.bots),
       s.levels[choices.level].name,
       s.menu.reach[choices.reach],
@@ -590,7 +675,7 @@ export class Menu {
       const tag = isPrimary(id) ? s.menu.tag.primary : w.slot === 3 ? s.menu.tag.power : id === "mescul" ? s.menu.tag.melee : s.menu.tag.pistol
       // A primary is a class: its health and speed come first.
       const figures = isPrimary(id) ? classFigures(s, id as PrimaryId).map(([label, value]) => `<span class="stat figure">${label}<b>${value}</b></span>`).join("") : ""
-      return `<span class="tag">${w.slot} · ${tag}</span><b id="${target.id}-${id}">${text.name}</b><span class="blurb" id="${target.id}-${id}-blurb">${text.blurb}</span>
+      return `<img class="gear-art" alt="" loading="lazy" src="/catalog/${id}.webp"><span class="tag">${w.slot} · ${tag}</span><b id="${target.id}-${id}">${text.name}</b><span class="blurb" id="${target.id}-${id}-blurb">${text.blurb}</span>
         <span class="stats">${figures}${bar(s.menu.stat.damage, (w.damage * w.pellets) / max.damage)}${bar(s.menu.stat.rate, rate / max.rate)}${bar(s.menu.stat.range, (w.range || 120) / max.range)}${bar(s.menu.stat.mag, Math.max(w.magazine, 1) / max.mag)}</span>`
     }
     // The mitraie can't be carried: it stays on the turrets.
@@ -647,6 +732,52 @@ export class Menu {
     const q = $<HTMLSelectElement>("s-quality")
     q.value = s.quality
     q.addEventListener("change", () => this.model.changeSetting("quality", q.value as Settings["quality"]))
+    const fields = $("graphics-fields")
+    for (const key of graphicsKeys) {
+      const label = document.createElement("label")
+      label.className = "field"
+      const captions: Record<string, string> = key === "shadows"
+        ? { bassa: "disable", media: "staticShadow", alta: "movingShadow" }
+        : { bassa: "sparse", media: "qMid", alta: "dense", off: "disable", on: "enable" }
+      const options = controls[key].map(v => captions[v] ? `<option value="${v}" data-t="${captions[v]}"></option>` : `<option value="${v}">${v} px</option>`)
+      label.innerHTML = `<span data-t="${key}"></span><select id="s-${key}"><option value="" data-t="preset"></option>${options.join("")}</select>`
+      const select = label.querySelector("select")!
+      if (key === "textures" || key === "occlusion") select.disabled = this.look !== "ver"
+      select.value = s.graphics?.[key] ?? ""
+      select.onchange = () => this.model.changeSetting("graphics", validGraphics({ ...s.graphics, [key]: select.value }))
+      fields.append(label)
+    }
+    const result = $("s-result")
+    const restore = () => {
+      for (const key of graphicsKeys) $<HTMLSelectElement>("s-" + key).value = ""
+      this.model.changeSetting("graphics", {})
+      result.hidden = true
+    }
+    $("s-default").onclick = restore
+    const auto = $<HTMLButtonElement>("s-bench")
+    auto.onclick = async () => {
+      auto.disabled = true
+      result.hidden = false
+      result.textContent = t().static.testing
+      const previous = s.graphics
+      const quality = s.quality
+      try {
+        const chosen = await benchmark()
+        if (previous !== s.graphics || quality !== s.quality) {
+          result.hidden = true
+          return
+        }
+        restore()
+        q.value = chosen
+        this.model.changeSetting("quality", chosen)
+        result.textContent = t().static.quality + " · " + t().quality[chosen]
+        result.hidden = false
+      } catch {
+        result.textContent = t().static.benchFailed
+      } finally {
+        auto.disabled = false
+      }
+    }
     const crouch = $<HTMLSelectElement>("s-crouch")
     crouch.value = s.crouch
     crouch.addEventListener("change", () => this.model.changeSetting("crouch", crouch.value as Settings["crouch"]))
@@ -658,6 +789,15 @@ export class Menu {
   }
 
   // ---------------------------------------------------------------- look
+
+  /** Reflect an offline fallback without changing the saved preference. */
+  showLook(look: LookId) {
+    this.look = look
+    this.renderPendingGraphics()
+    for (const id of ["s-textures", "s-occlusion"]) $<HTMLSelectElement>(id).disabled = look !== "ver"
+    for (const button of $("look-switch").querySelectorAll<HTMLButtonElement>("[data-look]"))
+      button.setAttribute("aria-pressed", String(button.dataset.look === look))
+  }
 
   /** The look's two buttons in the header. Choosing the other one reloads the page with it. */
   private bindLook() {

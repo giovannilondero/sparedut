@@ -23,11 +23,52 @@ export interface NetStats {
 
 const WINDOW = 120
 
+/** Ignore isolated loading spikes. A capped 60 Hz monitor can only show
+ * headroom through steady frame delivery, not a reading above 60 FPS. */
+export function resolutionStep(frames: number[], scale: number, min: number, max: number, elapsed: number) {
+  if (frames.length < 45 || elapsed < 1250) return scale
+  let late = 0, slow = 0
+  for (const ms of frames) {
+    if (ms > 18.6) late++
+    if (ms > 27) slow++
+  }
+  if (late > frames.length * .22 || slow > frames.length * .09)
+    return Math.max(min, Math.min(max, scale) - (slow > frames.length * .25 ? .2 : .1))
+  if (frames.length >= WINDOW && elapsed >= 6000 && late <= 3)
+    return Math.min(max, scale + .075)
+  return scale
+}
+
+/** Lower particle density and the volume sample count only after sustained
+ * pressure, without relinking shaders or shrinking gameplay smoke. */
+export function effectsBudget() {
+  let load = 0, samples = 0, clear = 0, scale = 1
+  return (ms: number, active: boolean) => {
+    if (!active) {
+      load = samples = clear = 0
+      return scale = 1
+    }
+    samples++
+    if (ms > 21) load++
+    if (samples >= 36) {
+      if (load >= 10) scale = Math.max(.55, scale - .15)
+      clear = load < 2 ? clear + 1 : 0
+      if (clear >= 4) {
+        scale = Math.min(1, scale + .075)
+        clear = 0
+      }
+      load = samples = 0
+    }
+    return scale
+  }
+}
+
 export class PerfMonitor {
   private frames: number[] = []
   private cpu: number[] = []
   private lastPanel = 0
   private lastAdjust = 0
+  private budget: number[] = []
   private calls = 0
   private triangles = 0
   private el: HTMLElement
@@ -48,7 +89,11 @@ export class PerfMonitor {
   }
 
   /** Call after drawing: `renderer.info` with autoReset off counts all passes. */
-  sample(frameMs: number, cpuMs: number) {
+  sample(frameMs: number, cpuMs: number, playing = true) {
+    if (playing) {
+      this.budget.push(frameMs)
+      if (this.budget.length > WINDOW) this.budget.shift()
+    } else this.budget.length = 0
     this.frames.push(frameMs)
     this.cpu.push(cpuMs)
     if (this.frames.length > WINDOW) this.frames.shift()
@@ -67,20 +112,12 @@ export class PerfMonitor {
     return { avg, low, cpu }
   }
 
-  /**
-   * Dynamic resolution: below ~55 fps it steps down; above a steady ~70 fps
-   * for a few seconds it steps back up. Returns true if it changed the scale.
-   */
   adapt(now: number, min: number, max: number): boolean {
-    if (now - this.lastAdjust < 1500 || this.frames.length < WINDOW) return false
-    const { avg } = this.stats()
-    let next = this.scale
-    if (avg > 1000 / 55) next = Math.max(min, this.scale - 0.15)
-    else if (avg < 1000 / 72 && now - this.lastAdjust > 5000) next = Math.min(max, this.scale + 0.1)
+    const next = resolutionStep(this.budget, this.scale, min, max, now - this.lastAdjust)
     if (Math.abs(next - this.scale) < 0.01) return false
     this.scale = next
     this.lastAdjust = now
-    this.frames = []
+    this.budget.length = 0
     return true
   }
 
@@ -94,12 +131,13 @@ export class PerfMonitor {
     const L = t().perf
     const color = fps >= 58 ? "#9fe08a" : fps >= 40 ? "#f0c45d" : "#ff6b5a"
     this.el.innerHTML = `
-      <b style="color:${color}">${fps.toFixed(0)} FPS</b>
+      <b style="color:${color}">${fps.toFixed(0)} FPS <code></code></b>
       <span>frame ${avg.toFixed(1)} ms · 1% ${low.toFixed(1)} ms</span>
       <span>CPU ${cpu.toFixed(1)} ms</span>
       <span>${this.calls} draw call · ${(this.triangles / 1000).toFixed(0)}k tri</span>
       <span>${canvas.width}×${canvas.height} @ ${this.renderer.getPixelRatio().toFixed(2)}x · ${extra.quality}</span>
       ${n ? `<span>ping ${Math.round(n.ping)} ms · tick ${n.tick}</span><span>${L.snaps} ${n.snapEvery.toFixed(0)}±${n.snapJitter.toFixed(0)} ms · ${n.players} ${L.players}</span><span>${L.corrections} ${n.corrections}/60 · max ${(n.worstCorrection * 100).toFixed(0)} cm</span>` : `<span>${L.menu}</span>`}
       <small>${L.hide}</small>`
+    this.el.querySelector("code")!.textContent = document.getElementById("build-id")?.textContent ?? "local"
   }
 }

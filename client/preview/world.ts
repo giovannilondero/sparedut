@@ -20,18 +20,18 @@ renderer.outputColorSpace = THREE.SRGBColorSpace
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 renderer.toneMappingExposure = 1.05
 renderer.shadowMap.enabled = true
-renderer.shadowMap.type = THREE.PCFSoftShadowMap
+renderer.shadowMap.type = THREE.PCFShadowMap
 renderer.setPixelRatio(Math.min(devicePixelRatio, Number(q.get("pr") ?? 1.5)))
 
 const look = createLook(lookFromUrl(), renderer)
 
 const scene = new THREE.Scene()
-const camera = new THREE.PerspectiveCamera(75, 1, 0.05, 2500)
+const camera = new THREE.PerspectiveCamera(75, 1, 0.12, 2500)
 const t0 = performance.now()
 const mapId = MAP_IDS.find((id) => id === q.get("map")) ?? ("glemone" satisfies MapId)
 const map = MAPS[mapId]
 const { flagBases: FLAG_BASES, pickups: PICKUPS } = map
-const world = createWorld(scene, renderer, map)
+const world = await createWorld(scene, renderer, map)
 const buildMs = performance.now() - t0
 // ?q=bassa|media|alta: the quality setting, as the game applies it
 const quality = (["bassa", "media", "alta"] as const).find((x) => x === q.get("q"))
@@ -178,13 +178,13 @@ const loop = (now: number) => {
 requestAnimationFrame(loop)
 
 // For tooling: snapshots a framing (downscaled jpeg) without waiting for the loop.
-;(globalThis as Record<string, unknown>).__shot = (c: number[] | null, t = 5, w = 960) => {
+;(globalThis as Record<string, unknown>).__shot = (c: number[] | null, t = 5, w = 960, timeOfDay?: import("../../shared/day.ts").TimeOfDay, dayProgress = 0) => {
   if (c) {
     camera.position.set(c[0], c[1], c[2])
     camera.lookAt(c[3], c[4], c[5])
   } else world.menuCamera(t, camera)
   camera.updateMatrixWorld()
-  world.update(0.016, t, { pickups: PICKUPS.map(() => "up"), flags: mode === "frico" ? { benandanti: { pos: FLAG_BASES.benandanti, state: "base" }, malandanti: { pos: FLAG_BASES.malandanti, state: "base" } } : null, hill: mode === "culine" ? { owner: null, contested: false } : null, ...extras(t), camera })
+  world.update(0.016, t, { timeOfDay, dayProgress, pickups: PICKUPS.map(() => "up"), flags: mode === "frico" ? { benandanti: { pos: FLAG_BASES.benandanti, state: "base" }, malandanti: { pos: FLAG_BASES.malandanti, state: "base" } } : null, hill: mode === "culine" ? { owner: null, contested: false } : null, ...extras(t), camera })
   look.render(scene, camera)
   const out = document.createElement("canvas")
   out.width = w

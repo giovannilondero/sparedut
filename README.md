@@ -6,7 +6,7 @@ i **Benandanti** (fusti di finocchio, salvano il raccolto) contro i **Malandanti
 
 Multigiocatore online e in rete locale, fino a 16 giocatori, con bot a tre livelli di bravura; contro i bot si gioca anche offline, senza server.
 Interfaccia in **friulano** o **italiano** (selettore in alto a destra nel menu); `Esc` torna indietro in tutti i menu.
-Due stili grafici, dal selettore in basso a destra: **Cumò** (l'originale) e **Vêr** (realistico: superfici fotografate e armi modellate in Blender). La scelta resta salvata nel browser.
+Il selettore in alto permette di scegliere tra **Vêr**, lo stile predefinito con superfici fotografiche e modelli Blender, e **Cumò**, più leggero, con texture disegnate e versioni semplificate degli stessi modelli. La scelta resta salvata nel browser. Ogni mappa ha la sua luce, dal tramonto di Vençon alla notte in laguna a Maran.
 
 ## Avvio
 
@@ -27,8 +27,14 @@ All'avvio il server stampa gli indirizzi di rete locale: gli altri computer dell
 
 ### Su Cloudflare
 
-Con [Alchemy](https://alchemy.run) (`alchemy.run.ts`): il client come asset statici, le partite in un Durable Object
-(`server/worker.ts`, lo stesso `Hub` del server Bun) creato in Europa occidentale.
+Cloudflare serve il client come asset statici. Solo `/ws` arriva al Worker (`server/worker.ts`), che gestisce le partite
+in un Durable Object in Europa occidentale con lo stesso `Hub` del server Bun. Un deploy chiude le partite in corso.
+
+Con **Workers Builds** usa la radice del repository, lascia vuoto il comando di build e usa `npx wrangler deploy`
+per il deploy. La configurazione in `wrangler.jsonc` esegue già `pnpm build` per generare `dist/` e prepara il modulo
+WebAssembly di Rapier per il Worker. Con `npx wrangler deploy --dry-run` puoi verificare la build senza pubblicarla.
+
+Puoi anche usare [Alchemy](https://alchemy.run) (`alchemy.run.ts`) da locale o da GitHub Actions.
 
 ```sh
 pnpm exec alchemy profile edit --add Cloudflare    # una volta: login all'account Cloudflare
@@ -37,8 +43,7 @@ DEPLOY_DOMAIN=sparedut.example.com pnpm cf:deploy  # su un dominio dell'account
 pnpm cf:destroy
 ```
 
-Il primo deploy installa nell'account lo stato di Alchemy, condiviso con la CI.
-Un deploy chiude le partite in corso.
+Il primo deploy con Alchemy installa nell'account il suo stato, condiviso con la CI.
 
 ## Installare il gioco
 
@@ -203,7 +208,9 @@ Stack dalle linee guida (`giovannilondero/game-dev-guidelines`, 3D): **Ritmo** (
 - `client/offline.ts`, `client/host.worker.ts`: le stanze offline, ospitate in un worker del browser dallo stesso `Hub` del server (vedi `docs/adr/0001-offline-rooms-hosted-in-the-browser.md`)
 - `server/nav-graphs.ts`: i grafi dei bot precalcolati (costano decine di secondi di CPU); `pnpm nav` li rifà quando cambia una mappa, il movimento o la fisica, e `test/nav.test.ts` controlla che siano aggiornati
 - `client/`: rendering Three.js (mondo, avatar, arma in prima persona, effetti), audio sintetizzato con Howler, predizione e interpolazione, HUD e menu
-- `client/looks.ts`: i due stili grafici; **Vêr** carica le superfici fotografate di `client/public/tex/` e le armi di `client/public/models/`, esportate dagli script Blender di `assets/blender/` (`pnpm models`)
+- `client/looks.ts`: i due stili grafici; **Vêr** carica le superfici fotografate di `client/public/tex/` e le armi di `client/public/models/`, esportate dagli script Blender di `assets/blender/` (`pnpm models`). Lo stesso comando genera i modelli leggeri di **Cumò** in `client/public/carvings/`
+- `client/world/maps/glemone.ts` e `client/models/people.ts` costruiscono il borgo e i personaggi in entrambi gli stili. Le texture delle facciate, del panorama e dei costumi in `client/public/glemone/` e `client/public/viandants.webp` sono immagini generate con IA. Le aperture del Duomo seguono le collisioni in `shared/maps/glemone.ts`
+- Le altre mappe in `client/world/maps/` riusano le facciate di Glemone e aggiungono edifici e dettagli locali. `masonry.ts` disegna archi e portali, `workyards.ts` le fabbriche e le caserme, `lagoon.ts` i casoni e la foresteria. Per **Vêr**, `client/world/surfaces.ts` associa i materiali di ogni mappa alle [texture fotografiche e alle mappe delle normali](client/public/tex/README.md).
 - `client/public/manifest.webmanifest`, `client/public/icons/`, `client/installed.ts`: il gioco installabile; le icone vengono da `favicon.svg` (`pnpm icons` le ridisegna con Brave senza finestra)
 - `test/`: test senza browser della simulazione, del grafo dei bot e di partite intere fra bot
 

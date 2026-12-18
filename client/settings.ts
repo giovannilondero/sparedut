@@ -1,3 +1,4 @@
+import { TIMES, type TimeOfDay } from "../shared/day.ts"
 /** Player settings, saved in the browser. */
 import { ROOM_MODE_IDS, type BotLevel, type RoomModeId } from "../shared/folklore.ts"
 import { ROOM_MAP_IDS, type RoomMapId } from "../shared/maps/index.ts"
@@ -10,7 +11,10 @@ import type { CrouchMode } from "./controls.ts"
 import type { Lang } from "./i18n.ts"
 import type { CreateOptions } from "./menu-model.ts"
 
+import { validGraphics, type Graphics } from "./graphics.ts"
+
 export interface Settings {
+  graphics?: Graphics
   name: string
   /** Interface language: Friulian or Italian. */
   lang: Lang
@@ -28,8 +32,9 @@ export interface Settings {
   /** Dynamic resolution: lowers the resolution when FPS drops. */
   autoRes: boolean
   lastMode: RoomModeId
-  /** The last chosen map: it's also the menu background. */
+  /** The last chosen map: prepared while the menu is open. */
   lastMap: RoomMapId
+  lastTime?: TimeOfDay
   lastBots: number
   lastLevel: BotLevel
   lastMinutes: number
@@ -105,7 +110,10 @@ export function loadSettings(): Settings {
   try {
     const saved: Partial<Settings> = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}")
     const s: Settings = { ...DEFAULTS, ...saved }
+    s.graphics = validGraphics(saved.graphics)
+    if (!["bassa", "media", "alta"].includes(s.quality)) s.quality = DEFAULTS.quality
     // A value saved by an old version (or a removed map) falls back to the default.
+    if (s.lastTime && !TIMES.includes(s.lastTime)) delete s.lastTime
     if (!ROOM_MAP_IDS.includes(s.lastMap)) s.lastMap = DEFAULTS.lastMap
     if (!ROOM_MODE_IDS.includes(s.lastMode)) s.lastMode = DEFAULTS.lastMode
     if (s.crouch !== "hold" && s.crouch !== "toggle") s.crouch = DEFAULTS.crouch
@@ -141,10 +149,11 @@ export function saveSettings(s: Settings) {
  * The room the home screen's "play against the bots" button makes in one tap: Offline, with the
  * mode, map, duration, bots and bot skill chosen last, friendly fire off. It needs no game server.
  */
-export function oneTapRoom(s: Pick<Settings, "lastMode" | "lastMap" | "lastMinutes" | "lastBots" | "lastLevel">): CreateOptions {
+export function oneTapRoom(s: Pick<Settings, "lastMode" | "lastMap" | "lastTime" | "lastMinutes" | "lastBots" | "lastLevel">): CreateOptions {
   return {
     mode: s.lastMode,
     map: s.lastMap,
+    ...(s.lastTime && { timeOfDay: s.lastTime }),
     minutes: s.lastMinutes,
     reach: "offline",
     // The button promises bots: a room last made without them falls back to the default.
